@@ -17,15 +17,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'micro_status_flask
 import mosaic
 
 
-@pytest.fixture
-def dataset(tmp_path):
+def _zarr_supports_v3():
+    try:
+        zarr.open_group(zarr.storage.MemoryStore(), mode='w', zarr_format=3)
+    except TypeError:
+        return False
+    return True
+
+
+needs_zarr_v3 = pytest.mark.skipif(not _zarr_supports_v3(),
+                                   reason='OME-Zarr 0.5 tiles need zarr-python 3')
+
+
+def _write_tiles(tmp_path, zarr_format):
+    """Two-channel four-tile acquisitions with identical geometry per format."""
     acquisition = tmp_path / 'scan.ome.zarr'
     acquisition.mkdir()
     for channel in ('488', '561'):
         for number in range(4):
             tile = acquisition / f'Mag8_Tile{number}_Ch{channel}_Sh0.ome.zarr'
             try:
-                group = zarr.open_group(str(tile), mode='w', zarr_format=2)
+                group = zarr.open_group(str(tile), mode='w', zarr_format=zarr_format)
             except TypeError:
                 group = zarr.open_group(str(tile), mode='w')
             y, x = -12 * (number % 2), -12 * (number // 2)
@@ -34,20 +46,40 @@ def dataset(tmp_path):
                                                  ((3, 8, 8), (2, 2, 2)))):
                 create_array = (group.create_dataset if hasattr(group, 'create_dataset')
                                 else group.create_array)
+                extra = {'dimension_names': list('zyx')} if zarr_format == 3 else {}
                 array = create_array(str(i), shape=shape, dtype='uint16',
-                                     chunks=(2, 8, 8))
+                                     chunks=(2, 8, 8), **extra)
                 for z in range(shape[0]):
                     array[z, :, :] = (number + 1) * 100 + z * 10 * scale[0]
                 levels.append({'path': str(i), 'coordinateTransformations': [
                     {'type': 'scale', 'scale': list(scale)},
                     {'type': 'translation', 'translation': [0, y, x]},
                 ]})
-            group.attrs['multiscales'] = [{
-                'version': '0.4',
-                'axes': [{'name': axis, 'type': 'space'} for axis in 'zyx'],
-                'datasets': levels,
-            }]
+            if zarr_format == 3:
+                group.attrs['ome'] = {
+                    'version': '0.5',
+                    'multiscales': [{
+                        'axes': [{'name': axis, 'type': 'space'} for axis in 'zyx'],
+                        'datasets': levels,
+                    }],
+                }
+            else:
+                group.attrs['multiscales'] = [{
+                    'version': '0.4',
+                    'axes': [{'name': axis, 'type': 'space'} for axis in 'zyx'],
+                    'datasets': levels,
+                }]
     return tmp_path
+
+
+@pytest.fixture
+def dataset(tmp_path):
+    return _write_tiles(tmp_path, 2)
+
+
+@pytest.fixture
+def v3_dataset(tmp_path):
+    return _write_tiles(tmp_path, 3)
 
 
 class _FakeQuery:
@@ -64,8 +96,7 @@ class _FakeQuery:
         return [SimpleNamespace(id=3, name='Doe')]
 
 
-@pytest.fixture
-def app_client(dataset, monkeypatch):
+def _app_client(dataset, monkeypatch):
     pytest.importorskip('flask_sqlalchemy')
     import app as app_module
 
@@ -82,6 +113,16 @@ def app_client(dataset, monkeypatch):
     monkeypatch.setitem(app_module.app.config, 'TESTING', True)
     monkeypatch.setitem(app_module.app.config, 'SESSION_COOKIE_SECURE', False)
     return app_module, app_module.app.test_client()
+
+
+@pytest.fixture
+def app_client(dataset, monkeypatch):
+    return _app_client(dataset, monkeypatch)
+
+
+@pytest.fixture
+def v3_app_client(v3_dataset, monkeypatch):
+    return _app_client(v3_dataset, monkeypatch)
 
 
 def _login(client):
@@ -155,6 +196,64 @@ def test_flask_link_opens_mounted_viewer_and_serves_chunks(app_client):
             state = json.loads(unquote(viewer.headers['location'].split('#!', 1)[1]))
             source = state['layers'][0]['source']
             assert source.startswith('http://test/virtual-zarr/t/')
+            store = source.removesuffix('/|zarr3:')
+            metadata = await client.get(f'{store}/zarr.json')
+            assert metadata.status_code == 200
+            assert metadata.json()['zarr_format'] == 3
+            assert (await client.get(f'{store}/0/c/0/0/0')).status_code == 200
+
+    asyncio.run(check())
+
+
+@needs_zarr_v3
+def test_edit_page_shows_button_v3(v3_app_client):
+    app_module, client = v3_app_client
+    _login(client)
+    html = client.get('/datasets/1/edit').get_data(as_text=True)
+    assert 'View virtually stitched tiles' in html
+    match = re.search(r'name="token" value="([^"]+)"', html)
+    assert match
+    assert app_module.virtual_zarr_token_serializer().loads(match.group(1)) == ['CBI_Admin', 1]
+
+
+@needs_zarr_v3
+def test_open_v3_creates_manifest_and_redirects(v3_app_client, v3_dataset):
+    app_module, client = v3_app_client
+    _login(client)
+    response = client.post(
+        '/datasets/1/virtual_stitched',
+        data={'token': app_module.virtual_zarr_token_serializer().dumps(['CBI_Admin', 1])})
+    assert response.status_code == 302
+    location = response.headers['Location']
+    parsed = urlparse(location)
+    assert parsed.path == '/virtual-zarr/datasets/1/viewer'
+    assert not parsed.netloc
+
+    group, _ = mosaic.load_group(v3_dataset, 0)
+    manifest = json.loads((v3_dataset / 'mosaic.json').read_text())
+    assert manifest['positions_zyx'] == group['stage_positions']
+    assert [entry['name'] for entry in manifest['channels']] == ['Ch488', 'Ch561']
+
+
+@needs_zarr_v3
+def test_v3_link_serves_chunks_from_v3_sources(v3_app_client):
+    from server import create_asgi_app
+
+    app_module, flask_client = v3_app_client
+    _login(flask_client)
+    form_token = app_module.virtual_zarr_token_serializer().dumps(['CBI_Admin', 1])
+    launched = flask_client.post('/datasets/1/virtual_stitched',
+                                 data={'token': form_token})
+    assert launched.status_code == 302
+
+    async def check():
+        transport = httpx.ASGITransport(app=create_asgi_app(app_module.app))
+        async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+            viewer = await client.get(launched.headers['Location'])
+            assert viewer.status_code == 302
+            assert viewer.headers['location'].startswith('/virtual-zarr/v/viewer/')
+            state = json.loads(unquote(viewer.headers['location'].split('#!', 1)[1]))
+            source = state['layers'][0]['source']
             store = source.removesuffix('/|zarr3:')
             metadata = await client.get(f'{store}/zarr.json')
             assert metadata.status_code == 200

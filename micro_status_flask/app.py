@@ -265,7 +265,7 @@ def prepare_virtual_mosaic(dataset):
     root = dataset_directory(dataset)
     acquisitions = list_acquisitions(root)
     if not acquisitions:
-        raise MosaicError('No MesoSPIM OME-Zarr 0.4 acquisitions were found.')
+        raise MosaicError('No MesoSPIM OME-Zarr acquisitions were found.')
     acquisition = 0
     for index in range(len(acquisitions)):
         _, manifest = load_group(root, index)
@@ -286,7 +286,7 @@ def mosaic_view(dataset_id):
         root = dataset_directory(dataset)
         acquisitions = list_acquisitions(root)
         if not acquisitions:
-            raise MosaicError('No MesoSPIM OME-Zarr 0.4 acquisitions were found.')
+            raise MosaicError('No MesoSPIM OME-Zarr acquisitions were found.')
         acquisition = request.args.get('acquisition', default=0, type=int)
         group, manifest = load_group(root, acquisition)
         data = view_data(root, group, manifest)
@@ -353,7 +353,7 @@ def brightness_view(dataset_id):
         root = dataset_directory(dataset)
         acquisitions = list_acquisitions(root)
         if not acquisitions:
-            raise MosaicError('No MesoSPIM OME-Zarr 0.4 acquisitions were found.')
+            raise MosaicError('No MesoSPIM OME-Zarr acquisitions were found.')
         acquisition = request.args.get('acquisition', default=0, type=int)
         group, manifest = load_group(root, acquisition)
         data = brightness_data(group, manifest, load_gains(root, group))

@@ -46,10 +46,16 @@ def dataset_directory(dataset):
     raise MosaicError("Neither the FastStore nor the Hive dataset folder is accessible.")
 
 
+def _is_tile_store(path):
+    """Zarr v2 (.zgroup + .zattrs) or Zarr v3 (zarr.json) tile store marker."""
+    return ((path / '.zgroup').is_file() and (path / '.zattrs').is_file()
+            or (path / 'zarr.json').is_file())
+
+
 def _tile_paths(folder):
     return [path for path in folder.iterdir() if path.is_dir()
             and path.name.endswith('.ome.zarr') and TILE_NAME.search(path.name)
-            and (path / '.zattrs').is_file() and (path / '.zgroup').is_file()]
+            and _is_tile_store(path)]
 
 
 def list_acquisitions(root):
@@ -76,10 +82,23 @@ def _metadata(path):
     import numpy as np
 
     try:
-        attrs = json.loads((path / '.zattrs').read_text(encoding='utf-8'))
-        multiscales = attrs['multiscales']
-        if len(multiscales) != 1 or multiscales[0].get('version') != '0.4':
-            raise MosaicError(f'{path.name}: expected one OME-Zarr 0.4 multiscale image')
+        if (path / '.zattrs').is_file():
+            attrs = json.loads((path / '.zattrs').read_text(encoding='utf-8'))
+            multiscales = attrs['multiscales']
+            if len(multiscales) != 1 or multiscales[0].get('version') != '0.4':
+                raise MosaicError(f'{path.name}: expected one OME-Zarr 0.4 multiscale image')
+            zarr_format, dtype_key = 2, 'dtype'
+        else:
+            store = json.loads((path / 'zarr.json').read_text(encoding='utf-8'))
+            if store.get('zarr_format') != 3:
+                raise MosaicError(f'{path.name}: unsupported tile store metadata')
+            attrs = store.get('attributes', {}).get('ome')
+            if not isinstance(attrs, dict) or attrs.get('version') != '0.5':
+                raise MosaicError(f'{path.name}: expected OME-Zarr 0.5 group metadata')
+            multiscales = attrs['multiscales']
+            if len(multiscales) != 1 or multiscales[0].get('version', '0.5') != '0.5':
+                raise MosaicError(f'{path.name}: expected one OME-Zarr 0.5 multiscale image')
+            zarr_format, dtype_key = 3, 'data_type'
         ms = multiscales[0]
         axes = [axis['name'] if isinstance(axis, dict) else axis for axis in ms['axes']]
         if axes[-3:] != ['z', 'y', 'x'] or axes[:-3] not in (
@@ -92,10 +111,11 @@ def _metadata(path):
             name = level['path']
             if not re.fullmatch(r'\d+', name):
                 raise MosaicError(f'{path.name}: invalid pyramid level path')
-            array = json.loads((path / name / '.zarray').read_text(encoding='utf-8'))
-            if array.get('zarr_format') != 2:
-                raise MosaicError(f'{path.name}: expected Zarr v2 tile arrays')
-            level_dtype = np.dtype(array['dtype'])
+            array_file = '.zarray' if zarr_format == 2 else 'zarr.json'
+            array = json.loads((path / name / array_file).read_text(encoding='utf-8'))
+            if array.get('zarr_format') != zarr_format:
+                raise MosaicError(f'{path.name}: expected Zarr v{zarr_format} tile arrays')
+            level_dtype = np.dtype(array[dtype_key])
             if dtype is not None and dtype != level_dtype:
                 raise MosaicError(f'{path.name}: pyramid levels have different pixel types')
             dtype = level_dtype

@@ -68,7 +68,7 @@ The **shared SQLite database is the contract between the two projects**:
 | `/datasets/new` | Create a new record (sets the `created` timestamp). |
 | `/datasets/<id>/restart` | Restart processing. MesoSPIM: submits `mesospim_utils` (`automated.py`) as a SLURM job (zarr input, `ims` final file). RSCM: writes a stitch-queue file under `RSCM_FOLDER_STITCHING/queueStitch`. |
 | `/datasets/<id>/move` | Move a dataset to `<HIVE_ROOT>`: generates an sbatch script (`rclone copy` → `rclone check` → source to trash, with complete/error markers) under `<FS_ROOT>/tmp/move_jobs`, submits it, sets `moving=1`. |
-| `/datasets/<id>/mosaic` | Align MesoSPIM OME-Zarr 0.4 tiles on a zoomable z-plane and save the positions in `mosaic.json` beside the dataset. |
+| `/datasets/<id>/mosaic` | Align MesoSPIM OME-Zarr 0.4/0.5 tiles on a zoomable z-plane and save the positions in `mosaic.json` beside the dataset. |
 | `/datasets/<id>/virtual_stitched` | **View virtually stitched tiles**: prepares `mosaic.json` beside the dataset when missing (created from the stage positions; a valid existing manifest is reused) and opens the virtually stitched mosaic in Neuroglancer in a new tab (see below). |
 | `/datasets/<id>/export_imaris` | Submit a MesoSPIM virtual-mosaic Imaris export to SLURM's `ai` partition (32 CPUs, 256 GB RAM). |
 | `/login`, `/logout`, `/profile` | LDAP authentication (see below). |
@@ -146,8 +146,9 @@ Notes:
 On a MesoSPIM dataset's edit page, select **Align OME-Zarr tiles**. The viewer
 finds acquisitions in the dataset directory (or one directory below), including
 either its FastStore or Hive location. It requires numbered, rectangular,
-column-major `Tile0`, `Tile1`, ... OME-Zarr 0.4 groups with stage translations in
-their multiscales metadata. Select an acquisition if more than one is present.
+column-major `Tile0`, `Tile1`, ... OME-Zarr 0.4 (Zarr v2) or 0.5 (Zarr v3) groups
+with stage translations in their multiscales metadata. Select an acquisition if
+more than one is present.
 The first channel is shown; the resulting geometry applies to all channels.
 
 The viewer starts at the middle z-plane with low-resolution images. Scroll to
