@@ -177,6 +177,28 @@ def test_open_creates_manifest_and_redirects(app_client, dataset):
     assert [entry['name'] for entry in manifest['channels']] == ['Ch488', 'Ch561']
 
 
+def test_saved_flip_y_changes_virtual_pixels_without_moving_tiles(dataset):
+    from virtual_mesospim import VirtualMosaic
+    from virtual_mesospim.config import load_mosaic_configs
+
+    group, _ = mosaic.load_group(dataset, 0)
+    source = group['channels'][0]['tiles'][0]['path'] / '0'
+    tile = zarr.open_array(str(source), mode='r+')
+    tile[0, :, :] = [[row] * 16 for row in range(16)]
+    positions = group['stage_positions']
+    path = mosaic.save_positions(dataset, group, positions)
+    before = VirtualMosaic(load_mosaic_configs(path)[0])
+    first = before.compose_chunk(0, (0, 0, 0))
+
+    mosaic.save_positions(dataset, group, positions, flip_y=True)
+    after = VirtualMosaic(load_mosaic_configs(path)[0])
+    flipped = after.compose_chunk(0, (0, 0, 0))
+    assert after.levels[0].origins_zyx == before.levels[0].origins_zyx
+    assert first[0, 0, 0] == 0
+    assert flipped[0, 0, 0] == 15
+    assert tile[0, 0, 0] == 0
+
+
 def test_flask_link_opens_mounted_viewer_and_serves_chunks(app_client):
     from server import create_asgi_app
 

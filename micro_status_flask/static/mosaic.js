@@ -4,6 +4,8 @@
     const config = JSON.parse(document.getElementById('mosaic-config').textContent);
     const data = config.data;
     const positions = data.positions_zyx.map(position => position.slice());
+    let flipX = data.flip_x;
+    let flipY = data.flip_y;
     const baseWidth = data.tiles[0].levels.at(-1).width;
     const status = document.getElementById('viewer-status');
     const zInput = document.getElementById('z-plane');
@@ -107,7 +109,8 @@
             Math.ceil(levels[level].height / data.tile_size)
         );
         source.getTileUrl = (level, x, y) => `${config.image_root}/${i}/${level}/${x}/${y}.png` +
-            `?z=${zInput.value}&lo=${lowInput.value}&hi=${highInput.value}`;
+            `?z=${zInput.value}&lo=${lowInput.value}&hi=${highInput.value}` +
+            `&flip_x=${Number(flipX)}&flip_y=${Number(flipY)}`;
         return source;
     }
 
@@ -241,14 +244,24 @@
         viewer.viewport.zoomBy(1 / 1.5);
         viewer.viewport.applyConstraints();
     });
-    document.getElementById('save-positions').addEventListener('click', async event => {
-        event.target.disabled = true;
+    const saveButton = document.getElementById('save-positions');
+    const flipXButton = document.getElementById('flip-x');
+    const flipYButton = document.getElementById('flip-y');
+    function updateFlips() {
+        for (const [button, active] of [[flipXButton, flipX], [flipYButton, flipY]]) {
+            button.classList.toggle('active', active);
+            button.setAttribute('aria-pressed', String(active));
+        }
+    }
+    async function savePositions() {
+        for (const button of [saveButton, flipXButton, flipYButton]) button.disabled = true;
         message('Saving positions…');
+        const payload = JSON.stringify({ positions_zyx: positions, flip_x: flipX, flip_y: flipY });
         try {
             const response = await fetch(config.save_url, {
                 method: 'POST', credentials: 'same-origin',
                 headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': config.csrf_token },
-                body: JSON.stringify({ positions_zyx: positions })
+                body: payload
             });
             if (response.redirected) {
                 throw new Error('Sign-in expired. Sign in again before saving.');
@@ -259,13 +272,29 @@
             if (!response.ok || !result) {
                 throw new Error(result?.error || `Save failed (${response.status}).`);
             }
-            dirty = false;
-            message(result.message);
+            dirty = payload !== JSON.stringify({ positions_zyx: positions,
+                flip_x: flipX, flip_y: flipY });
+            message(dirty ? 'Saved; newer tile movements are unsaved.' : result.message);
         } catch (error) {
             message(error.message, true);
         } finally {
-            event.target.disabled = false;
+            for (const button of [saveButton, flipXButton, flipYButton]) button.disabled = false;
         }
+    }
+    saveButton.addEventListener('click', savePositions);
+    flipXButton.addEventListener('click', () => {
+        flipX = !flipX;
+        updateFlips();
+        dirty = true;
+        drawImages(true);
+        savePositions();
+    });
+    flipYButton.addEventListener('click', () => {
+        flipY = !flipY;
+        updateFlips();
+        dirty = true;
+        drawImages(true);
+        savePositions();
     });
     const selector = document.getElementById('acquisition');
     if (selector) selector.addEventListener('change', () => {
@@ -282,5 +311,6 @@
         }
     });
     updateLabels();
+    updateFlips();
     drawImages();
 })();

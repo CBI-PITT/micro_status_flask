@@ -265,6 +265,8 @@ def _matching_manifest(root, group):
         positions = data['positions_zyx']
         if not _valid_positions(positions, len(group['channels'][0]['tiles'])):
             return None
+        if any(type(data.get(key, False)) is not bool for key in ('flip_x', 'flip_y')):
+            return None
         return data
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
         return None
@@ -378,6 +380,8 @@ def view_data(root, group, manifest):
         'name': group['name'], 'rows': group['rows'], 'cols': group['cols'],
         'channels': [channel['name'] for channel in group['channels']],
         'saved': manifest is not None, 'positions_zyx': positions,
+        'flip_x': manifest.get('flip_x', False) if manifest else False,
+        'flip_y': manifest.get('flip_y', False) if manifest else False,
         'z_count': max(tile['levels'][0]['shape'][-3] for tile in tiles),
         'tile_size': TILE_SIZE,
         'contrast': _contrast(tiles),
@@ -403,6 +407,8 @@ def brightness_data(group, manifest, saved):
         'arms': [_tile_arm(tile) for tile in tiles],
         'gain_limits': [GAIN_MIN, GAIN_MAX],
         'saved': saved is not None, 'positions_zyx': positions,
+        'flip_x': manifest.get('flip_x', False) if manifest else False,
+        'flip_y': manifest.get('flip_y', False) if manifest else False,
         'z_count': max(tile['levels'][0]['shape'][-3] for channel in group['channels']
                        for tile in channel['tiles']),
         'tile_size': TILE_SIZE,
@@ -483,7 +489,7 @@ def _image_plane(path, level, z):
 
 
 def render_patch(group, tile_index, level_index, col, row, base_z, low, high,
-                 channel_index=0, gain=1.0):
+                 channel_index=0, gain=1.0, flip_x=False, flip_y=False):
     import numpy as np
     from PIL import Image
 
@@ -508,6 +514,8 @@ def render_patch(group, tile_index, level_index, col, row, base_z, low, high,
         raise MosaicError('Invalid contrast limits.')
     if not math.isfinite(gain) or not GAIN_MIN <= gain <= GAIN_MAX:
         raise MosaicError('Invalid brightness gain.')
+    if type(flip_x) is not bool or type(flip_y) is not bool:
+        raise MosaicError('Tile flips must be booleans.')
     dtype = np.dtype(tile['dtype'])
     limits = np.iinfo(dtype) if dtype.kind in 'iu' else None
     if limits and (low < limits.min or high > limits.max):
@@ -517,12 +525,19 @@ def render_patch(group, tile_index, level_index, col, row, base_z, low, high,
     if z < 0 or z >= level['shape'][-3]:
         pixels = np.zeros((min(TILE_SIZE, height - y), min(TILE_SIZE, width - x)), dtype='uint8')
     else:
+        patch_height, patch_width = min(TILE_SIZE, height - y), min(TILE_SIZE, width - x)
+        read_y = height - y - patch_height if flip_y else y
+        read_x = width - x - patch_width if flip_x else x
         # Zarr can decompress a much larger source chunk for a small patch.
         # Bound simultaneous reads of the high-resolution MesoSPIM chunks.
         with IMAGE_READS:
             pixels = _image_plane(str(tile['path']), level['path'], z)[
-                y:y + TILE_SIZE, x:x + TILE_SIZE
+                read_y:read_y + patch_height, read_x:read_x + patch_width
             ]
+        if flip_y:
+            pixels = pixels[::-1, :]
+        if flip_x:
+            pixels = pixels[:, ::-1]
         pixels = np.nan_to_num(pixels, nan=low, posinf=high, neginf=low)
         pixels = (np.clip((pixels.astype('float32') * gain - low) * (255 / (high - low)), 0, 255)
                   .astype('uint8'))
@@ -533,11 +548,17 @@ def render_patch(group, tile_index, level_index, col, row, base_z, low, high,
     return output.getvalue()
 
 
-def save_positions(root, group, positions):
+def save_positions(root, group, positions, flip_x=None, flip_y=None):
     count = len(group['channels'][0]['tiles'])
     if not _valid_positions(positions, count):
         raise MosaicError('Expected one integer [z, y, x] position per tile.')
     existing = _matching_manifest(root, group)
+    if flip_x is None:
+        flip_x = existing.get('flip_x', False) if existing else False
+    if flip_y is None:
+        flip_y = existing.get('flip_y', False) if existing else False
+    if type(flip_x) is not bool or type(flip_y) is not bool:
+        raise MosaicError('Tile flips must be booleans.')
     baseline = existing['positions_zyx'] if existing else group['stage_positions']
     if any(position[0] != baseline[i][0] for i, position in enumerate(positions)):
         raise MosaicError('Tile z positions cannot be changed in the 2-D viewer.')
@@ -553,9 +574,7 @@ def save_positions(root, group, positions):
         'overlap_yx': [max(0, min(.99, 1 - dy / sy)),
                        max(0, min(.99, 1 - dx / sx))],
         'chunk_shape_zyx': [32, 256, 256], 'blend': 'feather',
-        'positions_zyx': positions,
-        'row_direction': 1 if rows == 1 or positions[1][1] >= positions[0][1] else -1,
-        'col_direction': 1 if cols == 1 or positions[rows][2] >= positions[0][2] else -1,
+        'positions_zyx': positions, 'flip_x': flip_x, 'flip_y': flip_y,
         'gzip_level': 0, 'cache_chunks': 8, 'max_concurrent_chunks': 4,
         'name': group['folder'].stem, 'mount_path': 'stitched.ome.zarr',
     }

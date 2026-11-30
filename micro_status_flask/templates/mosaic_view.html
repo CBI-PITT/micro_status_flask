@@ -46,6 +46,14 @@
     </div>
     <span class="small text-muted">In Move mode, drag a tile to reposition it; drag the background to pan.</span>
 </div>
+<div class="d-flex align-items-center gap-2 mb-2">
+    <span class="small">Mirror each tile:</span>
+    <div class="btn-group btn-group-sm" role="group" aria-label="Tile pixel flips">
+        <button id="flip-x" type="button" class="btn btn-outline-primary" aria-pressed="false">Flip X</button>
+        <button id="flip-y" type="button" class="btn btn-outline-primary" aria-pressed="false">Flip Y</button>
+    </div>
+    <span class="small text-muted">Each flip saves the mosaic and applies to virtual stitching.</span>
+</div>
 <div id="viewer-status" role="status" aria-live="polite" class="mb-2"></div>
 <div id="tile-viewer" aria-label="MesoSPIM tile alignment viewer"></div>
 <script id="mosaic-config" type="application/json">{{ {

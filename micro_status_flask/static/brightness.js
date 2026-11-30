@@ -116,7 +116,8 @@
         );
         source.getTileUrl = (level, x, y) => `${config.image_root}/${channelIndex}/${i}/${level}/${x}/${y}.png` +
             `?z=${zInput.value}&lo=${lowInput.value}&hi=${highInput.value}` +
-            `&gain=${gains[channelIndex][i]}`;
+            `&gain=${gains[channelIndex][i]}&flip_x=${Number(data.flip_x)}` +
+            `&flip_y=${Number(data.flip_y)}`;
         return source;
     }
 

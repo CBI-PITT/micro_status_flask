@@ -165,6 +165,18 @@ so saving another acquisition replaces that manifest. Its `tiles` or `channels`,
 `mesospim_virtual_zarr`'s manifest loader; tile paths are relative to the
 manifest. The viewer reads source tiles without modifying them.
 
+**Flip X** and **Flip Y** mirror the pixels *inside every tile* horizontally or
+vertically (including all channels), just as `validate_tiles.py` does with
+`--stage-direction-x -1` or `--stage-direction-y -1`. Each button toggles its
+setting, saves the current positions and flip settings immediately to
+`mosaic.json`, and redraws the alignment preview. The lighting preview, virtual
+stitched viewer and Imaris export use the same settings; the original tiles are
+not changed. The manifest stores these settings as `flip_x` and `flip_y`
+booleans (both default to `false` for older manifests). `row_direction` and
+`col_direction` are used by the virtual stitcher only when `positions_zyx` is
+absent, to place tiles on an automatic grid; they do not flip tile pixels and
+are omitted from manifests written by this alignment viewer.
+
 The image routes serve on-demand PNG patches and cache a few decoded planes.
 The largest level-0 chunks in the supplied example expand to roughly 550 MiB;
 image reads are serialized to keep concurrent zoom requests from multiplying

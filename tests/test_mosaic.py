@@ -74,6 +74,60 @@ def test_stage_geometry_and_shared_channel_manifest(dataset):
         mosaic.save_positions(dataset, group, positions)
 
 
+def test_saved_tile_flips_preserve_positions_and_settings(dataset):
+    group, _ = mosaic.load_group(dataset, 0)
+    original = [p.copy() for p in group['stage_positions']]
+    path = mosaic.save_positions(dataset, group, original, flip_y=True)
+    manifest = json.loads(path.read_text())
+    assert manifest['positions_zyx'] == original
+    assert manifest['flip_y'] is True and manifest['flip_x'] is False
+    assert 'row_direction' not in manifest and 'col_direction' not in manifest
+    assert mosaic.view_data(dataset, group, manifest)['flip_y'] is True
+    assert mosaic.brightness_data(group, manifest, None)['flip_y'] is True
+
+    manifest['channels'][0]['color'] = 'green'
+    manifest['overlap_yx'] = [0.1, 0.2]
+    path.write_text(json.dumps(manifest))
+    mosaic.save_positions(dataset, group, original)
+    saved = json.loads(path.read_text())
+    assert saved['flip_y'] is True and saved['flip_x'] is False
+    assert saved['channels'][0]['color'] == 'green'
+    assert saved['overlap_yx'] == [0.1, 0.2]
+    assert json.loads(mosaic.save_positions(dataset, group, original, flip_x=True,
+                                            flip_y=False).read_text())['flip_x'] is True
+    with pytest.raises(mosaic.MosaicError, match='booleans'):
+        mosaic.save_positions(dataset, group, original, flip_y=1)
+
+
+@pytest.mark.parametrize('flip_x, flip_y', [(True, False), (False, True), (True, True)])
+def test_render_patch_flips_entire_tile_across_patch_boundaries(dataset, monkeypatch,
+                                                                flip_x, flip_y):
+    group, _ = mosaic.load_group(dataset, 0)
+    monkeypatch.setattr(mosaic, 'TILE_SIZE', 7)
+    for level_index, size in ((0, 8), (1, 16)):
+        level = group['channels'][0]['tiles'][0]['levels'][-1-level_index]
+        array = zarr.open_array(str(group['channels'][0]['tiles'][0]['path'] /
+                                    level['path']), mode='r+')
+        original = np.arange(size * size, dtype=np.uint16).reshape(size, size)
+        array[0, :, :] = original
+        mosaic._image_plane.cache_clear()
+        patches = []
+        for row in range((size + 6) // 7):
+            pieces = []
+            for col in range((size + 6) // 7):
+                image = mosaic.render_patch(group, 0, level_index, col, row, 0,
+                                            0, 255, flip_x=flip_x, flip_y=flip_y)
+                pieces.append(np.asarray(Image.open(BytesIO(image))))
+            patches.append(np.concatenate(pieces, axis=1))
+        expected = original
+        if flip_y:
+            expected = expected[::-1, :]
+        if flip_x:
+            expected = expected[:, ::-1]
+        np.testing.assert_array_equal(np.concatenate(patches, axis=0),
+                                      np.minimum(expected, 255).astype('uint8'))
+
+
 def test_render_coarse_first_and_select_z_and_contrast(dataset):
     group, _ = mosaic.load_group(dataset, 0)
     view = mosaic.view_data(dataset, group, None)
@@ -156,6 +210,8 @@ def test_viewer_routes_and_authenticated_save(dataset, monkeypatch):
     config = json.loads(match.group(1))
     assert config['data']['rows'] == 2
     assert config['data']['channels'] == ['Ch488', 'Ch561']
+    assert 'id="flip-x"' in html and 'id="flip-y"' in html
+    assert config['data']['flip_x'] is False and config['data']['flip_y'] is False
     image = client.get('/datasets/1/mosaic/tiles/0/0/0/0/0.png?z=2&lo=0&hi=200')
     assert image.status_code == 200
     assert Image.open(BytesIO(image.data)).size == (8, 8)
@@ -172,6 +228,31 @@ def test_viewer_routes_and_authenticated_save(dataset, monkeypatch):
     assert response.status_code == 200
     assert (dataset / 'mosaic.json').exists()
     assert client.get('/datasets/1/mosaic').status_code == 200
+
+    rejected = client.post(save_url, json={'positions_zyx': positions, 'flip_y': 'yes'},
+                           headers={'X-CSRF-Token': config['csrf_token']})
+    assert rejected.status_code == 400
+    response = client.post(save_url, json={'positions_zyx': positions, 'flip_y': True},
+                           headers={'X-CSRF-Token': config['csrf_token']})
+    assert response.status_code == 200
+    assert json.loads((dataset / 'mosaic.json').read_text())['flip_y'] is True
+    view = client.get('/datasets/1/mosaic').get_data(as_text=True)
+    assert json.loads(re.search(r'<script id="mosaic-config" type="application/json">(.*?)</script>',
+                                view, re.S).group(1))['data']['flip_y'] is True
+    brightness = client.get('/datasets/1/brightness').get_data(as_text=True)
+    assert json.loads(re.search(r'<script id="brightness-config" type="application/json">(.*?)</script>',
+                                brightness, re.S).group(1))['data']['flip_y'] is True
+    source = dataset / 'scan.ome.zarr' / 'Mag8_Tile0_Ch488_Sh0.ome.zarr' / '1'
+    array = zarr.open_array(str(source), mode='r+')
+    array[0, :, :] = [[100 + row] * 8 for row in range(8)]
+    mosaic._image_plane.cache_clear()
+    url = '/datasets/1/mosaic/tiles/0/0/0/0/0.png?z=0&lo=0&hi=200'
+    flipped = Image.open(BytesIO(client.get(url).data)).getpixel((0, 0))
+    original = Image.open(BytesIO(client.get(url + '&flip_y=0').data)).getpixel((0, 0))
+    assert flipped == int(107 * 255 / 200)
+    assert original == int(100 * 255 / 200)
+    brightness_url = '/datasets/1/brightness/tiles/0/0/0/0/0/0.png?z=0&lo=0&hi=200'
+    assert Image.open(BytesIO(client.get(brightness_url).data)).getpixel((0, 0)) == flipped
 
 
 def test_http_save_with_remember_cookie_and_no_session_csrf(dataset, monkeypatch):

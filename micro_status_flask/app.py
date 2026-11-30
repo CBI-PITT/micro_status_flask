@@ -307,11 +307,18 @@ def mosaic_patch(dataset_id, acquisition, tile_index, level_index, col, row):
     dataset = mosaic_dataset(dataset_id)
     try:
         root = dataset_directory(dataset)
-        group, _ = load_group(root, acquisition)
+        group, manifest = load_group(root, acquisition)
         z = int(request.args['z'])
         low = float(request.args['lo'])
         high = float(request.args['hi'])
-        image = render_patch(group, tile_index, level_index, col, row, z, low, high)
+        flip_x = request.args.get('flip_x', str(int(manifest.get('flip_x', False)))
+                                  if manifest else '0')
+        flip_y = request.args.get('flip_y', str(int(manifest.get('flip_y', False)))
+                                  if manifest else '0')
+        if flip_x not in ('0', '1') or flip_y not in ('0', '1'):
+            raise MosaicError('Invalid tile flip setting.')
+        image = render_patch(group, tile_index, level_index, col, row, z, low, high,
+                             flip_x=flip_x == '1', flip_y=flip_y == '1')
     except (MosaicError, ValueError, KeyError) as exc:
         abort(400, description=str(exc))
     return Response(image, mimetype='image/png',
@@ -337,7 +344,10 @@ def save_mosaic_positions(dataset_id, acquisition):
     try:
         root = dataset_directory(dataset)
         group, _ = load_group(root, acquisition)
-        path = save_positions(root, group, body.get('positions_zyx'))
+        if any(key in body and type(body[key]) is not bool for key in ('flip_x', 'flip_y')):
+            raise MosaicError('Tile flips must be booleans.')
+        path = save_positions(root, group, body.get('positions_zyx'),
+                              flip_x=body.get('flip_x'), flip_y=body.get('flip_y'))
     except MosaicError as exc:
         return jsonify(error=str(exc)), 400
     except OSError as exc:
@@ -375,13 +385,15 @@ def brightness_patch(dataset_id, acquisition, channel_index, tile_index, level_i
     dataset = mosaic_dataset(dataset_id)
     try:
         root = dataset_directory(dataset)
-        group, _ = load_group(root, acquisition)
+        group, manifest = load_group(root, acquisition)
         z = int(request.args['z'])
         low = float(request.args['lo'])
         high = float(request.args['hi'])
         gain = float(request.args.get('gain', 1.0))
         image = render_patch(group, tile_index, level_index, col, row, z, low, high,
-                             channel_index=channel_index, gain=gain)
+                             channel_index=channel_index, gain=gain,
+                             flip_x=manifest.get('flip_x', False) if manifest else False,
+                             flip_y=manifest.get('flip_y', False) if manifest else False)
     except (MosaicError, ValueError, KeyError) as exc:
         abort(400, description=str(exc))
     return Response(image, mimetype='image/png',
