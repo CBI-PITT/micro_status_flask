@@ -8,4 +8,10 @@ DATETIME_FORMAT = "%Y-%m-%d_%H-%M-%S"
 # Same-origin path for the virtual Zarr service mounted by server.py.
 VIRTUAL_ZARR_SERVICE_PATH = "/virtual-zarr"
 IMARIS_EXPORT_PYTHON = "/h20/home/iana/.conda/envs/pyimariswriter/bin/python"
+IMARIS_EXPORT_ZARR3_PYTHON = "/h20/home/iana/.conda/envs/microstatus-neuroglancer/bin/python"
 IMARIS_EXPORT_JOBS_DIR = "/CBI_FastStore/tmp/imaris_export_jobs"
+IMARIS_EXPORT_READER_THREADS = 4
+IMARIS_EXPORT_WRITER_THREADS = 16
+IMARIS_EXPORT_PREFETCHED_BLOCKS = 16
+IMARIS_EXPORT_V2_CACHE_GIB = 16
+IMARIS_EXPORT_V3_CACHE_GIB = 32

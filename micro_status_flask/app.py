@@ -451,6 +451,15 @@ def open_virtual_stitched(dataset_id):
                     f"datasets/{dataset_id}/viewer?token={token}")
 
 
+def imaris_export_python(group):
+    """Use Zarr 3 for any v3 tile; preserve the fast Zarr 2 path otherwise."""
+    for channel in group['channels']:
+        for tile in channel['tiles']:
+            if (tile['path'] / 'zarr.json').is_file():
+                return settings.IMARIS_EXPORT_ZARR3_PYTHON, settings.IMARIS_EXPORT_V3_CACHE_GIB
+    return settings.IMARIS_EXPORT_PYTHON, settings.IMARIS_EXPORT_V2_CACHE_GIB
+
+
 @app.route('/datasets/<int:dataset_id>/export_imaris', methods=['POST'])
 @login_required
 def export_dataset_to_imaris(dataset_id):
@@ -489,18 +498,23 @@ def export_dataset_to_imaris(dataset_id):
         os.makedirs(scripts_dir, exist_ok=True)
         os.makedirs(logs_dir, exist_ok=True)
         manifest_path = root / 'mosaic.json'
-        python_path = settings.IMARIS_EXPORT_PYTHON
+        export_python, source_cache_gib = imaris_export_python(group)
+        launcher = os.path.join(os.path.dirname(__file__), 'imaris_export_job.py')
         script = f'''#!/bin/bash
 set -euo pipefail
 
-PYIW_PYTHON={shlex.quote(python_path)}
+PYIW_PYTHON={shlex.quote(settings.IMARIS_EXPORT_PYTHON)}
 PYIW_ENV_ROOT="$(dirname "$(dirname "$PYIW_PYTHON")")"
 PYIW_SITE_PACKAGES="$("$PYIW_PYTHON" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+export MESOSPIM_PYIW_SITE_PACKAGES="$PYIW_SITE_PACKAGES"
 export LD_LIBRARY_PATH="$PYIW_SITE_PACKAGES/PyImarisWriter:$PYIW_ENV_ROOT/lib:${{LD_LIBRARY_PATH:-}}"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-exec "$PYIW_PYTHON" -u -m virtual_mesospim.export_ims \\
+exec {shlex.quote(export_python)} -u {shlex.quote(launcher)} \\
     {shlex.quote(str(manifest_path))} {shlex.quote(str(output))} \\
-    --reader-threads 8 --writer-threads 16 --max-prefetched-blocks 16
+    --reader-threads {settings.IMARIS_EXPORT_READER_THREADS} \\
+    --writer-threads {settings.IMARIS_EXPORT_WRITER_THREADS} \\
+    --max-prefetched-blocks {settings.IMARIS_EXPORT_PREFETCHED_BLOCKS} \\
+    --source-cache-gib {source_cache_gib}
 '''
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=scripts_dir,
                                          prefix=f'{job_name}_', suffix='.sbatch.sh',
@@ -509,8 +523,8 @@ exec "$PYIW_PYTHON" -u -m virtual_mesospim.export_ims \\
             script_path = handle.name
         log_pattern = os.path.join(logs_dir, f'{job_name}_%j.log')
         submitted = subprocess.run(
-            ['sbatch', '--parsable', '--partition=ai', '--cpus-per-task=32',
-             '--mem=256G', f'--job-name={job_name}',
+            ['sbatch', '--parsable', '--partition=ai', '--cpus-per-task=36',
+             '--mem=250G', f'--job-name={job_name}',
              f'--output={log_pattern}', f'--error={log_pattern}', script_path],
             capture_output=True, text=True)
         if submitted.returncode != 0:

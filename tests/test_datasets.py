@@ -317,19 +317,28 @@ def test_create_redirects_to_modality_page(app_client):
     assert response.headers['Location'].endswith('/rscm')
 
 
+@pytest.mark.parametrize('formats', [(2, 2), (3, 3), (2, 3)])
 def test_imaris_export_submits_quoted_job_and_leaves_database_unchanged(
-        app_client, monkeypatch, tmp_path):
+        app_client, monkeypatch, tmp_path, formats):
     app_module, client = app_client
     root = tmp_path / "data with 'quote'"
     root.mkdir()
     (root / 'mosaic.json').write_text('{}')
+    tiles = []
+    for i, zarr_format in enumerate(formats):
+        path = root / f'Tile{i}.ome.zarr'
+        path.mkdir()
+        if zarr_format == 3:
+            (path / 'zarr.json').write_text('{}')
+        tiles.append({'path': path})
     with app_module.app.app_context():
         ds = add_dataset(path_on_fast_store=str(root), imaris_file_path='existing.ims')
         commit()
         dataset_id = ds.id
     monkeypatch.setattr(app_module.settings, 'IMARIS_EXPORT_JOBS_DIR', str(tmp_path / 'jobs'))
     monkeypatch.setattr(app_module, 'prepare_virtual_mosaic',
-                        lambda dataset: (root, {'name': 'scan.ome.zarr'}))
+                        lambda dataset: (root, {'name': 'scan.ome.zarr',
+                                                'channels': [{'tiles': tiles}]}))
     monkeypatch.setattr(app_module, 'list_acquisitions', lambda root: [root / 'scan.ome.zarr'])
     calls = []
     run_shell = subprocess.run
@@ -354,7 +363,7 @@ def test_imaris_export_submits_quoted_job_and_leaves_database_unchanged(
     assert 'scan.ims' in response.get_data(as_text=True)
     assert calls[0][0][0] == 'squeue'
     sbatch_args = calls[1][0]
-    assert {'--parsable', '--partition=ai', '--cpus-per-task=32', '--mem=256G',
+    assert {'--parsable', '--partition=ai', '--cpus-per-task=36', '--mem=250G',
             f'--job-name=imaris_{dataset_id:05d}'}.issubset(sbatch_args)
     assert any(arg.endswith(f'/logs/imaris_{dataset_id:05d}_%j.log')
                for arg in sbatch_args if arg.startswith('--output='))
@@ -362,10 +371,19 @@ def test_imaris_export_submits_quoted_job_and_leaves_database_unchanged(
     assert run_shell(['/bin/bash', '-n', sbatch_args[-1]], capture_output=True).returncode == 0
     assert f'PYIW_PYTHON={shlex.quote(app_module.settings.IMARIS_EXPORT_PYTHON)}' in script
     assert 'PyImarisWriter:$PYIW_ENV_ROOT/lib' in script
-    assert '-u -m virtual_mesospim.export_ims' in script
+    assert 'export MESOSPIM_PYIW_SITE_PACKAGES="$PYIW_SITE_PACKAGES"' in script
+    expected_python = (app_module.settings.IMARIS_EXPORT_ZARR3_PYTHON if 3 in formats
+                       else app_module.settings.IMARIS_EXPORT_PYTHON)
+    cache_gib = (app_module.settings.IMARIS_EXPORT_V3_CACHE_GIB if 3 in formats
+                 else app_module.settings.IMARIS_EXPORT_V2_CACHE_GIB)
+    assert f'exec {shlex.quote(expected_python)} -u ' in script
+    assert 'imaris_export_job.py' in script
     assert shlex.quote(str(root / 'mosaic.json')) in script
     assert shlex.quote(str(root / 'virtual_ims' / 'scan.ims')) in script
-    assert '--reader-threads 8 --writer-threads 16 --max-prefetched-blocks 16' in script
+    assert '--reader-threads 4' in script
+    assert '--writer-threads 16' in script
+    assert '--max-prefetched-blocks 16' in script
+    assert f'--source-cache-gib {cache_gib}' in script
     assert not (root / 'virtual_ims' / 'scan.ims').exists()
     with app_module.app.app_context():
         assert get_dataset(dataset_id).imaris_file_path == 'existing.ims'
@@ -422,7 +440,8 @@ def test_imaris_export_does_not_duplicate_or_hide_submission_failure(
         dataset_id = ds.id
     monkeypatch.setattr(app_module.settings, 'IMARIS_EXPORT_JOBS_DIR', str(tmp_path / 'jobs'))
     monkeypatch.setattr(app_module, 'prepare_virtual_mosaic',
-                        lambda dataset: (root, {'name': 'scan.ome.zarr'}))
+                        lambda dataset: (root, {'name': 'scan.ome.zarr',
+                                                'channels': [{'tiles': [{'path': root}]}]}))
     if case == 'existing':
         output = root / 'virtual_ims'
         output.mkdir()

@@ -70,7 +70,7 @@ The **shared SQLite database is the contract between the two projects**:
 | `/datasets/<id>/move` | Move a dataset to `<HIVE_ROOT>`: generates an sbatch script (`rclone copy` → `rclone check` → source to trash, with complete/error markers) under `<FS_ROOT>/tmp/move_jobs`, submits it, sets `moving=1`. |
 | `/datasets/<id>/mosaic` | Align MesoSPIM OME-Zarr 0.4/0.5 tiles on a zoomable z-plane and save the positions in `mosaic.json` beside the dataset. |
 | `/datasets/<id>/virtual_stitched` | **View virtually stitched tiles**: prepares `mosaic.json` beside the dataset when missing (created from the stage positions; a valid existing manifest is reused) and opens the virtually stitched mosaic in Neuroglancer in a new tab (see below). |
-| `/datasets/<id>/export_imaris` | Submit a MesoSPIM virtual-mosaic Imaris export to SLURM's `ai` partition (32 CPUs, 256 GB RAM). |
+| `/datasets/<id>/export_imaris` | Submit a MesoSPIM virtual-mosaic Imaris export to SLURM's `ai` partition (36 CPUs, 250 GB RAM). |
 | `/login`, `/logout`, `/profile` | LDAP authentication (see below). |
 
 ## Authentication
@@ -222,7 +222,15 @@ app at `/virtual-zarr` and mounts Flask at `/`; Uvicorn serves both on port 1414
 On a MesoSPIM edit page with OME-Zarr tiles, **Export to Imaris** uses the same
 `mosaic.json` as the virtual-stitched viewer (creating it from stage positions
 if needed). It submits `virtual_mesospim.export_ims` using the Python interpreter
-in `IMARIS_EXPORT_PYTHON` and requests the `ai` partition, 32 CPUs and 256 GB RAM.
+in `IMARIS_EXPORT_PYTHON` for Zarr v2-only acquisitions, or
+`IMARIS_EXPORT_ZARR3_PYTHON` when any tile uses OME-Zarr 0.5/Zarr v3. A small
+launcher preloads the native PyImarisWriter library before importing NumPy or
+Zarr, so the Zarr-3-capable interpreter can use the same writer. The job
+requests the `ai` partition, 36 CPUs and 250 GB RAM; its starting settings
+are 4 reader threads, 16 writer threads, 16 prefetched output blocks, and a
+bounded 16 GiB (v2) or 32 GiB (v3/mixed) decoded source cache. The shared
+exporter uses partial reads for local v2 Blosc chunks under Zarr 2 and caches
+Z slabs within logical source chunks under Zarr 3, including sharded inputs.
 The completed file is written to `<dataset>/virtual_ims/<acquisition>.ims`;
 the exporter refuses to overwrite it. SLURM scripts and logs are under
 `IMARIS_EXPORT_JOBS_DIR`; the page reports the job ID, output and log location.
