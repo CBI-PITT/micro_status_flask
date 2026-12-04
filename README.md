@@ -66,7 +66,7 @@ The **shared SQLite database is the contract between the two projects**:
 | `/rscm` | RSCM dashboard: same table and filters, restricted to RSCM datasets. |
 | `/datasets/<id>/edit` | Edit a curated subset of fields in a two-column layout (RSCM-specific fields appear only for RSCM datasets; unlisted fields and the created timestamp are left untouched). After saving, returns to the modality page for the dataset. Deletion is not supported. |
 | `/datasets/new` | Create a new record (sets the `created` timestamp). |
-| `/datasets/<id>/restart` | Restart processing. MesoSPIM: submits `mesospim_utils` (`automated.py`) as a SLURM job (zarr input, `ims` final file). RSCM: writes a stitch-queue file under `RSCM_FOLDER_STITCHING/queueStitch`. |
+| `/datasets/<id>/restart` | Restart processing. MesoSPIM: invokes the production monitor's uv-managed `mesospim_utils_zarrv3` command to queue SLURM jobs with `--final-file-type ims`. RSCM: writes a stitch-queue file under `RSCM_FOLDER_STITCHING/queueStitch`. |
 | `/datasets/<id>/move` | Move a dataset to `<HIVE_ROOT>`: generates an sbatch script (`rclone copy` → `rclone check` → source to trash, with complete/error markers) under `<FS_ROOT>/tmp/move_jobs`, submits it, sets `moving=1`. |
 | `/datasets/<id>/mosaic` | Align MesoSPIM OME-Zarr 0.4/0.5 tiles on a zoomable z-plane and save the positions in `mosaic.json` beside the dataset. |
 | `/datasets/<id>/virtual_stitched` | **View virtually stitched tiles**: prepares `mosaic.json` beside the dataset when missing (created from the stage positions; a valid existing manifest is reused) and opens the virtually stitched mosaic in Neuroglancer in a new tab (see below). |
@@ -140,6 +140,23 @@ Notes:
 - The separate `requirements-viewer.txt` only covers the older tile-alignment
   viewer, not Neuroglancer or the combined server.
 - `python3 -m compileall micro_status_flask` is the safe syntax check.
+
+## Restart MesoSPIM processing
+
+**Restart Processing** uses the same command as the production microstatus
+monitor:
+
+```text
+uv run --project <mesospim_utils_zarrv3 project> python -u <project>/mesospim_utils/automated.py automated-method-slurm <dataset path> --final-file-type ims
+```
+
+Configure the uv executable, project root, and script path through
+`MESOSPIM_PROCESSING_UV`, `MESOSPIM_PROCESSING_PROJECT`, and
+`MESOSPIM_PROCESSING_SCRIPT` in `micro_status_flask/settings.py`. The dataset
+path is passed as one subprocess argument, including when it contains spaces.
+The button reports an error if the command fails to queue its jobs. With the
+updated mesospim_utils pipeline, `ims` registers the tiles and exports them
+directly to Imaris without a BigStitcher fusion stage.
 
 ## MesoSPIM OME-Zarr tile alignment
 

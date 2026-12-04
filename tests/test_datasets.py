@@ -317,6 +317,68 @@ def test_create_redirects_to_modality_page(app_client):
     assert response.headers['Location'].endswith('/rscm')
 
 
+def test_restart_mesospim_uses_production_uv_command(app_client, monkeypatch):
+    app_module, client = app_client
+    dataset_path = "/CBI_FastStore/Acquire/MesoSPIM/data with 'quotes'"
+    with app_module.app.app_context():
+        dataset = add_dataset(path_on_fast_store=dataset_path)
+        commit()
+        dataset_id = dataset.id
+    calls = []
+
+    def submit(args, **kwargs):
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(args, 0, 'jobs queued', '')
+
+    monkeypatch.setattr(app_module.subprocess, 'run', submit)
+    login(client)
+    response = client.post(f'/datasets/{dataset_id}/restart', follow_redirects=True)
+    assert 'Processing restart submitted' in response.get_data(as_text=True)
+    assert calls == [([
+        '/h20/home/lab/miniconda3/bin/uv',
+        'run', '--project', '/h20/home/lab/src/mesospim_utils_zarrv3/mesospim_utils',
+        'python', '-u',
+        '/h20/home/lab/src/mesospim_utils_zarrv3/mesospim_utils/mesospim_utils/automated.py',
+        'automated-method-slurm', dataset_path, '--final-file-type', 'ims',
+    ], {'capture_output': True, 'text': True, 'check': True})]
+
+
+@pytest.mark.parametrize('failure,detail', [
+    ('exit', 'SLURM unavailable'), ('missing_uv', 'uv not found'),
+])
+def test_restart_mesospim_reports_submission_failure(app_client, monkeypatch, failure, detail):
+    app_module, client = app_client
+    with app_module.app.app_context():
+        dataset = add_dataset()
+        commit()
+        dataset_id = dataset.id
+
+    def fail(args, **kwargs):
+        if failure == 'exit':
+            raise subprocess.CalledProcessError(2, args, stderr=detail)
+        raise FileNotFoundError(detail)
+
+    monkeypatch.setattr(app_module.subprocess, 'run', fail)
+    login(client)
+    response = client.post(f'/datasets/{dataset_id}/restart', follow_redirects=True)
+    text = response.get_data(as_text=True)
+    assert f'Failed to restart processing: {detail}' in text
+    assert 'Processing restart submitted' not in text
+
+
+def test_restart_mesospim_rejects_missing_dataset_path(app_client, monkeypatch):
+    app_module, client = app_client
+    with app_module.app.app_context():
+        dataset = add_dataset(path_on_fast_store=None)
+        commit()
+        dataset_id = dataset.id
+    monkeypatch.setattr(app_module.subprocess, 'run',
+                        lambda *args, **kwargs: pytest.fail('No command should run'))
+    login(client)
+    response = client.post(f'/datasets/{dataset_id}/restart', follow_redirects=True)
+    assert 'has no absolute FastStore path' in response.get_data(as_text=True)
+
+
 @pytest.mark.parametrize('formats', [(2, 2), (3, 3), (2, 3)])
 def test_imaris_export_submits_quoted_job_and_leaves_database_unchanged(
         app_client, monkeypatch, tmp_path, formats):

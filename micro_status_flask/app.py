@@ -546,25 +546,25 @@ exec {shlex.quote(export_python)} -u {shlex.quote(launcher)} \\
 def restart_processing(dataset_id):
     dataset = Dataset.query.get_or_404(dataset_id)
     if dataset.modality == "mesospim":
-        # cmd = [     # old version for btf only
-        #     '/h20/home/lab/miniconda3/envs/mesospim_utils/bin/python',
-        #     '/h20/home/lab/src/mesospim_utils/mesospim_utils/automated.py',
-        #     'automated-method-slurm',
-        #     dataset.path_on_fast_store if ' ' not in dataset.path_on_fast_store else f'"{dataset.path_on_fast_store}"'
-        # ]
-        cmd = [    # new version for zarr
-            '/h20/home/lab/miniconda3/envs/mesospim_dev/bin/python',
-            '/h20/home/lab/src/mesospim_utils_v0.1/mesospim_utils/automated.py',
+        dataset_path = dataset.path_on_fast_store
+        if not dataset_path or not os.path.isabs(dataset_path):
+            flash(f"Cannot restart processing: dataset {dataset.id} has no absolute FastStore path.", "danger")
+            return redirect(url_for('edit_dataset', dataset_id=dataset.id))
+        cmd = [
+            settings.MESOSPIM_PROCESSING_UV, 'run', '--project',
+            settings.MESOSPIM_PROCESSING_PROJECT, 'python', '-u',
+            settings.MESOSPIM_PROCESSING_SCRIPT,
             'automated-method-slurm',
-            dataset.path_on_fast_store if ' ' not in dataset.path_on_fast_store else f'"{dataset.path_on_fast_store}"',
-            '--final-file-type',
-            'ims'
+            dataset_path, '--final-file-type', 'ims',
         ]
         try:
-            subprocess.run(cmd)
-            flash(f"Processing restarted for dataset {dataset.id}.", "success")
-        except subprocess.CalledProcessError as e:
-            flash(f"Failed to restart processing: {e}", "danger")
+            subprocess.run(cmd, capture_output=True, text=True, check=True)
+            flash(f"Processing restart submitted for dataset {dataset.id}.", "success")
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or str(exc)).strip()
+            flash(f"Failed to restart processing: {detail}", "danger")
+        except OSError as exc:
+            flash(f"Failed to restart processing: {exc}", "danger")
     elif dataset.modality == "rscm":
         rscm_txt_file_name = f"{str(dataset.id).zfill(5)}_{dataset.pi_obj.name}_{dataset.cl_obj.name}_{dataset.name}.txt"
         txt_file_path = os.path.join(settings.RSCM_FOLDER_STITCHING, 'queueStitch', rscm_txt_file_name)
