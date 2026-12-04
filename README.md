@@ -64,13 +64,14 @@ The **shared SQLite database is the contract between the two projects**:
 |---|---|
 | `/` | MesoSPIM dashboard (default page): dataset table filtered by modality, time (`week` / `month` / `year`) and PI. Non-admin users automatically see only their own PI's datasets; the admin account (role ID defined in code) can filter by any PI. |
 | `/rscm` | RSCM dashboard: same table and filters, restricted to RSCM datasets. |
-| `/datasets/<id>/edit` | Edit a curated subset of fields in a two-column layout (RSCM-specific fields appear only for RSCM datasets; unlisted fields and the created timestamp are left untouched). After saving, returns to the modality page for the dataset. Deletion is not supported. |
+| `/datasets/<id>/edit` | Edit shared dataset fields and choose an available FastStore/Hive raw or decon copy for MesoSPIM tile tools. RSCM-specific fields appear only for RSCM datasets; unlisted fields and the created timestamp are left untouched. Saving returns to the modality page. |
 | `/datasets/new` | Create a new record (sets the `created` timestamp). |
 | `/datasets/<id>/restart` | Restart processing. MesoSPIM: invokes the production monitor's uv-managed `mesospim_utils_zarrv3` command to queue SLURM jobs with `--final-file-type ims`. RSCM: writes a stitch-queue file under `RSCM_FOLDER_STITCHING/queueStitch`. |
 | `/datasets/<id>/move` | Move a dataset to `<HIVE_ROOT>`: generates an sbatch script (`rclone copy` → `rclone check` → source to trash, with complete/error markers) under `<FS_ROOT>/tmp/move_jobs`, submits it, sets `moving=1`. |
-| `/datasets/<id>/mosaic` | Align MesoSPIM OME-Zarr 0.4/0.5 tiles on a zoomable z-plane and save the positions in `mosaic.json` beside the dataset. |
-| `/datasets/<id>/virtual_stitched` | **View virtually stitched tiles**: prepares `mosaic.json` beside the dataset when missing (created from the stage positions; a valid existing manifest is reused) and opens the virtually stitched mosaic in Neuroglancer in a new tab (see below). |
-| `/datasets/<id>/export_imaris` | Submit a MesoSPIM virtual-mosaic Imaris export to SLURM's `ai` partition (36 CPUs, 250 GB RAM). |
+| `/datasets/<id>/mosaic` | Align MesoSPIM OME-Zarr 0.4/0.5 tiles on a zoomable z-plane and save the positions in `mosaic.json` in the selected copy's root. |
+| `/datasets/<id>/virtual_stitched` | **View virtually stitched tiles**: prepares `mosaic.json` in the selected copy when missing (created from stage positions; a valid existing manifest is reused) and opens the mosaic in Neuroglancer in a new tab. |
+| `/datasets/<id>/export_imaris` | Submit an Imaris export for the selected copy to SLURM's `ai` partition (36 CPUs, 250 GB RAM). |
+| `/datasets/<id>/restore_decon` | After the dataset move to Hive is complete, rename a trashed decon `.ome.zarr` acquisition back to its original FastStore `decon` directory without replacing an existing copy. |
 | `/login`, `/logout`, `/profile` | LDAP authentication (see below). |
 
 ## Authentication
@@ -92,6 +93,7 @@ The **shared SQLite database is the contract between the two projects**:
 | `micro_status_flask/models.py` | SQLAlchemy models (`Dataset`, `PI`, `CLNumber`) mapping the existing schema |
 | `micro_status_flask/forms.py` | WTForms definitions (`DatasetForm`) |
 | `micro_status_flask/mosaic.py` | Discover stage-positioned OME-Zarr tiles, render selected slices and save manifests |
+| `micro_status_flask/dataset_copies.py` | Discover decon acquisitions in FastStore trash and restore them |
 | `micro_status_flask/static/mosaic.js` | Tile alignment controls and viewport-aware image loading |
 | `micro_status_flask/settings.py` | Paths shared with the bot (DB location, storage folders, move-jobs dir) |
 | `micro_status_flask/templates/` | Jinja templates |
@@ -160,12 +162,19 @@ directly to Imaris without a BigStitcher fusion stage.
 
 ## MesoSPIM OME-Zarr tile alignment
 
-On a MesoSPIM dataset's edit page, select **Align OME-Zarr tiles**. The viewer
-finds acquisitions in the dataset directory (or one directory below), including
-either its FastStore or Hive location. It requires numbered, rectangular,
+On a MesoSPIM dataset's edit page, select an available **FastStore raw**,
+**Hive raw**, **FastStore decon**, or **Hive decon** copy, then select
+**Align OME-Zarr tiles**. The copy selector does not reload or submit the shared
+edit form. The four tile tools operate only on the selected copy; the form,
+**Restart Processing**, and **Move to Hive** still apply to the dataset record.
+The viewer finds acquisitions in that copy's root (or one directory below).
+It requires numbered, rectangular,
 column-major `Tile0`, `Tile1`, ... OME-Zarr 0.4 (Zarr v2) or 0.5 (Zarr v3) groups
 with stage translations in their multiscales metadata. Select an acquisition if
 more than one is present.
+If every tile reports the same XY stage translation, a matching `mosaic.json`
+in the selected copy's root supplies the grid and positions instead. Without
+one, the viewer cannot infer a tile grid.
 The first channel is shown; the resulting geometry applies to all channels.
 
 The viewer starts at the middle z-plane with low-resolution images. Scroll to
@@ -175,9 +184,10 @@ in Move mode, dragging the background still pans. In overlapping areas, the
 topmost tile is selected. Use each tile's arrow buttons to move it one
 highest-resolution pixel at a time (Shift+arrow button moves ten). Click
 **Save positions** to create or update
-`mosaic.json` in the dataset directory. Existing positions for the selected
-acquisition are loaded when reopening it. A dataset has a single `mosaic.json`,
-so saving another acquisition replaces that manifest. Its `tiles` or `channels`,
+`mosaic.json` in the selected copy's root. Existing positions for the selected
+acquisition are loaded when reopening it. Each copy has a single `mosaic.json`,
+so saving another acquisition within the same copy replaces that manifest.
+Its `tiles` or `channels`,
 `rows`, `cols` and `positions_zyx` keys are compatible with
 `mesospim_virtual_zarr`'s manifest loader; tile paths are relative to the
 manifest. The viewer reads source tiles without modifying them.
@@ -202,8 +212,8 @@ that memory usage.
 ## Virtual stitched tiles in Neuroglancer
 
 On a MesoSPIM dataset's edit page, select **View virtually stitched tiles**
-(shown whenever OME-Zarr tiles are discovered). The route creates
-`mosaic.json` beside the dataset from the stage positions when it is missing
+(shown whenever OME-Zarr tiles are discovered in the selected copy). The route creates
+`mosaic.json` in that copy's root from the stage positions when it is missing
 (a valid existing manifest, including manual positions and per-channel colors,
 is reused, never silently replaced) and opens a new tab with the virtually
 stitched mosaic in Neuroglancer: a zoomed-out single-panel (XY) view showing
@@ -248,11 +258,26 @@ are 4 reader threads, 16 writer threads, 16 prefetched output blocks, and a
 bounded 16 GiB (v2) or 32 GiB (v3/mixed) decoded source cache. The shared
 exporter uses partial reads for local v2 Blosc chunks under Zarr 2 and caches
 Z slabs within logical source chunks under Zarr 3, including sharded inputs.
-The completed file is written to `<dataset>/virtual_ims/<acquisition>.ims`;
+The completed file is written to `<selected-copy>/virtual_ims/<acquisition>.ims`;
 the exporter refuses to overwrite it. SLURM scripts and logs are under
 `IMARIS_EXPORT_JOBS_DIR`; the page reports the job ID, output and log location.
 The existing `imaris_file_path` database field is not changed. Only one job per
-dataset can be queued or running at a time for the submitting account.
+dataset copy can be queued or running at a time for the submitting account.
+
+## Restore a trashed decon acquisition
+
+The monitor moves decon `.ome.zarr` acquisition directories (not the whole
+`decon` directory) to the corresponding dataset-relative location under
+`DECON_TRASH_LOCATION` on FastStore. When one is present, the edit page lists
+it under **Decon in FastStore trash**. Once the dataset's move to Hive has
+finished (`moved=1`, `moving=0`), **Restore to FastStore** renames that
+acquisition to its original `<FastStore dataset>/decon/` path, creating parent
+directories if the original dataset folder has moved. It never overwrites an
+existing acquisition or transfers the trashed copy to Hive. Each restore
+request is authenticated and signed for the specific dataset and acquisition;
+the server checks the paths and move status again before renaming. The monitor
+normally removes FastStore trash after three days, and may purge it earlier
+when space is low, so restore is offered only while the acquisition exists.
 
 ## External auth config
 

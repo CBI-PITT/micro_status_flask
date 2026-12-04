@@ -18,10 +18,11 @@ from itsdangerous import BadSignature, URLSafeTimedSerializer
 
 import settings
 from auth import setup_auth
+from dataset_copies import list_trashed_decon, restore_decon
 from forms import DatasetForm, EditDatasetForm, RSCMEditDatasetForm
-from mosaic import (MosaicError, brightness_data, dataset_directory, list_acquisitions,
-                    load_gains, load_group, render_patch, save_gains, save_positions,
-                    view_data)
+from mosaic import (MosaicError, brightness_data, dataset_copy_roots, dataset_directory,
+                    list_acquisitions, load_gains, load_group, render_patch,
+                    save_gains, save_positions, view_data)
 from models import CLNumber, db, Dataset, PI
 
 app = Flask(__name__)
@@ -39,6 +40,7 @@ BRIGHTNESS_TOKEN_SALT = 'mosaic-brightness'
 VIRTUAL_ZARR_TOKEN_SALT = 'virtual-zarr-viewer'
 VIRTUAL_ZARR_TOKEN_MAX_AGE = 24 * 60 * 60
 IMARIS_EXPORT_TOKEN_SALT = 'imaris-export'
+RESTORE_DECON_TOKEN_SALT = 'restore-decon'
 
 
 def mosaic_token_serializer():
@@ -55,6 +57,23 @@ def virtual_zarr_token_serializer():
 
 def imaris_export_token_serializer():
     return URLSafeTimedSerializer(app.secret_key, salt=IMARIS_EXPORT_TOKEN_SALT)
+
+
+def restore_decon_token_serializer():
+    return URLSafeTimedSerializer(app.secret_key, salt=RESTORE_DECON_TOKEN_SALT)
+
+
+def copy_token_data(dataset_id, copy, acquisition=None):
+    data = [current_user.get_id(), dataset_id]
+    if copy is not None:
+        data.append(copy)
+    if acquisition is not None:
+        data.append(acquisition)
+    return data
+
+
+def edit_copy_url(dataset_id, copy):
+    return url_for('edit_dataset', dataset_id=dataset_id, **({'copy': copy} if copy else {}))
 
 
 def virtual_zarr_data_token(dataset_id, path):
@@ -239,18 +258,74 @@ def edit_dataset(dataset_id):
         flash("Dataset updated successfully.", "success")
         return redirect(url_for(modality_list_endpoint(dataset.modality)))
 
-    show_mosaic = False
-    if (dataset.modality or '').lower() == 'mesospim':
+    labels = {'faststore_raw': 'FastStore - raw', 'hive_raw': 'Hive - raw',
+              'faststore_decon': 'FastStore - decon', 'hive_decon': 'Hive - decon'}
+    copies = []
+    roots = dataset_copy_roots(dataset)
+    for key in ('hive_raw', 'faststore_raw', 'hive_decon', 'faststore_decon'):
+        if key not in roots:
+            continue
+        path = roots[key]
+        if not path.is_dir():
+            continue
         try:
-            show_mosaic = bool(list_acquisitions(dataset_directory(dataset)))
+            root = dataset_directory(dataset, key)
+            has_tiles = ((dataset.modality or '').lower() == 'mesospim'
+                         and bool(list_acquisitions(root)))
+            if (key.endswith('_raw') and (dataset.modality or '').lower() == 'mesospim'
+                    and not has_tiles and not any(
+                        child.is_dir() and child.name.endswith('.ome.zarr')
+                        for child in root.iterdir())):
+                # A restored decon acquisition may be the only content in a
+                # recreated FastStore dataset folder; it is not a raw copy.
+                continue
         except (MosaicError, OSError):
-            pass
+            continue
+        copies.append({'key': key, 'label': labels[key], 'path': root,
+                       'has_tiles': has_tiles,
+                       'imaris_token': imaris_export_token_serializer().dumps(
+                           copy_token_data(dataset_id, key)),
+                       'virtual_token': virtual_zarr_token_serializer().dumps(
+                           copy_token_data(dataset_id, key))})
+    requested = request.args.get('copy')
+    preference = (('hive_raw', 'faststore_raw', 'hive_decon', 'faststore_decon')
+                  if dataset.moved else
+                  ('faststore_raw', 'hive_raw', 'faststore_decon', 'hive_decon'))
+    selected_copy = (requested if any(item['key'] == requested for item in copies)
+                     else next((key for key in preference if any(
+                         item['key'] == key and item['has_tiles'] for item in copies)),
+                               copies[0]['key'] if copies else None))
+    try:
+        trashed_names = list_trashed_decon(dataset)
+    except OSError as exc:
+        flash(f'Could not check FastStore trash: {exc}', 'warning')
+        trashed_names = []
+    trashed = [{'name': name, 'token': restore_decon_token_serializer().dumps(
+        [current_user.get_id(), dataset_id, name])} for name in trashed_names]
     return render_template('edit_dataset.html', form=form, dataset=dataset,
-                           show_mosaic=show_mosaic,
-                           imaris_export_token=imaris_export_token_serializer().dumps(
-                               [current_user.get_id(), dataset_id]),
-                           virtual_zarr_token=virtual_zarr_token_serializer().dumps(
-                               [current_user.get_id(), dataset_id]))
+                           copies=copies, selected_copy=selected_copy, trashed=trashed)
+
+
+@app.route('/datasets/<int:dataset_id>/restore_decon', methods=['POST'])
+@login_required
+def restore_dataset_decon(dataset_id):
+    dataset = mosaic_dataset(dataset_id)
+    acquisition = request.form.get('acquisition', '')
+    try:
+        data = restore_decon_token_serializer().loads(
+            request.form.get('token', ''), max_age=VIRTUAL_ZARR_TOKEN_MAX_AGE)
+    except BadSignature:
+        abort(403, description='Restore authorization expired or invalid. Reload the edit page.')
+    if data != [current_user.get_id(), dataset_id, acquisition]:
+        abort(403, description='Restore authorization does not match this acquisition.')
+    try:
+        destination = restore_decon(dataset, acquisition)
+        flash(f'Restored decon acquisition to {destination}.', 'success')
+    except MosaicError as exc:
+        flash(str(exc), 'danger')
+    except OSError as exc:
+        flash(f'Could not restore decon acquisition: {exc}', 'danger')
+    return redirect(edit_copy_url(dataset_id, 'faststore_decon'))
 
 
 def mosaic_dataset(dataset_id):
@@ -260,15 +335,20 @@ def mosaic_dataset(dataset_id):
     return dataset
 
 
-def prepare_virtual_mosaic(dataset):
+def prepare_virtual_mosaic(dataset, copy=None):
     """Reuse aligned tiles, or save stage positions for the first acquisition."""
-    root = dataset_directory(dataset)
+    root = dataset_directory(dataset, copy)
     acquisitions = list_acquisitions(root)
     if not acquisitions:
         raise MosaicError('No MesoSPIM OME-Zarr acquisitions were found.')
     acquisition = 0
     for index in range(len(acquisitions)):
-        _, manifest = load_group(root, index)
+        try:
+            _, manifest = load_group(root, index)
+        except MosaicError:
+            # A different acquisition may have the saved manifest; retry the
+            # first acquisition below if no matching manifest can be found.
+            continue
         if manifest is not None:
             acquisition = index
             break
@@ -282,8 +362,9 @@ def prepare_virtual_mosaic(dataset):
 @login_required
 def mosaic_view(dataset_id):
     dataset = mosaic_dataset(dataset_id)
+    copy = request.args.get('copy')
     try:
-        root = dataset_directory(dataset)
+        root = dataset_directory(dataset, copy)
         acquisitions = list_acquisitions(root)
         if not acquisitions:
             raise MosaicError('No MesoSPIM OME-Zarr acquisitions were found.')
@@ -292,13 +373,14 @@ def mosaic_view(dataset_id):
         data = view_data(root, group, manifest)
     except MosaicError as exc:
         flash(str(exc), 'danger')
-        return redirect(url_for('edit_dataset', dataset_id=dataset_id))
+        return redirect(edit_copy_url(dataset_id, copy))
     token = mosaic_token_serializer().dumps(
-        [current_user.get_id(), dataset_id, acquisition]
+        copy_token_data(dataset_id, copy, acquisition)
     )
     return render_template('mosaic_view.html', dataset=dataset, data=data,
-                           acquisitions=[str(p.relative_to(root)) for p in acquisitions],
-                           acquisition=acquisition, csrf_token=token)
+                            acquisitions=[str(p.relative_to(root)) for p in acquisitions],
+                            acquisition=acquisition, csrf_token=token, copy=copy,
+                            copy_path=root)
 
 
 @app.route('/datasets/<int:dataset_id>/mosaic/tiles/<int:acquisition>/<int:tile_index>/<int:level_index>/<int:col>/<int:row>.png')
@@ -306,7 +388,7 @@ def mosaic_view(dataset_id):
 def mosaic_patch(dataset_id, acquisition, tile_index, level_index, col, row):
     dataset = mosaic_dataset(dataset_id)
     try:
-        root = dataset_directory(dataset)
+        root = dataset_directory(dataset, request.args.get('copy'))
         group, manifest = load_group(root, acquisition)
         z = int(request.args['z'])
         low = float(request.args['lo'])
@@ -329,6 +411,7 @@ def mosaic_patch(dataset_id, acquisition, tile_index, level_index, col, row):
 @login_required
 def save_mosaic_positions(dataset_id, acquisition):
     dataset = mosaic_dataset(dataset_id)
+    copy = request.args.get('copy')
     try:
         token_data = mosaic_token_serializer().loads(
             request.headers.get('X-CSRF-Token', ''),
@@ -336,13 +419,13 @@ def save_mosaic_positions(dataset_id, acquisition):
         )
     except BadSignature:
         return jsonify(error='Save authorization expired or invalid. Reopen the viewer.'), 403
-    if token_data != [current_user.get_id(), dataset_id, acquisition]:
+    if token_data != copy_token_data(dataset_id, copy, acquisition):
         return jsonify(error='Save authorization does not match this dataset.'), 403
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         abort(400, description='Expected JSON with positions_zyx.')
     try:
-        root = dataset_directory(dataset)
+        root = dataset_directory(dataset, copy)
         group, _ = load_group(root, acquisition)
         if any(key in body and type(body[key]) is not bool for key in ('flip_x', 'flip_y')):
             raise MosaicError('Tile flips must be booleans.')
@@ -359,8 +442,9 @@ def save_mosaic_positions(dataset_id, acquisition):
 @login_required
 def brightness_view(dataset_id):
     dataset = mosaic_dataset(dataset_id)
+    copy = request.args.get('copy')
     try:
-        root = dataset_directory(dataset)
+        root = dataset_directory(dataset, copy)
         acquisitions = list_acquisitions(root)
         if not acquisitions:
             raise MosaicError('No MesoSPIM OME-Zarr acquisitions were found.')
@@ -369,13 +453,14 @@ def brightness_view(dataset_id):
         data = brightness_data(group, manifest, load_gains(root, group))
     except MosaicError as exc:
         flash(str(exc), 'danger')
-        return redirect(url_for('edit_dataset', dataset_id=dataset_id))
+        return redirect(edit_copy_url(dataset_id, copy))
     token = brightness_token_serializer().dumps(
-        [current_user.get_id(), dataset_id, acquisition]
+        copy_token_data(dataset_id, copy, acquisition)
     )
     return render_template('brightness_view.html', dataset=dataset, data=data,
-                           acquisitions=[str(p.relative_to(root)) for p in acquisitions],
-                           acquisition=acquisition, csrf_token=token)
+                            acquisitions=[str(p.relative_to(root)) for p in acquisitions],
+                            acquisition=acquisition, csrf_token=token, copy=copy,
+                            copy_path=root)
 
 
 @app.route('/datasets/<int:dataset_id>/brightness/tiles/<int:acquisition>/'
@@ -384,7 +469,7 @@ def brightness_view(dataset_id):
 def brightness_patch(dataset_id, acquisition, channel_index, tile_index, level_index, col, row):
     dataset = mosaic_dataset(dataset_id)
     try:
-        root = dataset_directory(dataset)
+        root = dataset_directory(dataset, request.args.get('copy'))
         group, manifest = load_group(root, acquisition)
         z = int(request.args['z'])
         low = float(request.args['lo'])
@@ -404,6 +489,7 @@ def brightness_patch(dataset_id, acquisition, channel_index, tile_index, level_i
 @login_required
 def save_brightness(dataset_id, acquisition):
     dataset = mosaic_dataset(dataset_id)
+    copy = request.args.get('copy')
     try:
         token_data = brightness_token_serializer().loads(
             request.headers.get('X-CSRF-Token', ''),
@@ -411,13 +497,13 @@ def save_brightness(dataset_id, acquisition):
         )
     except BadSignature:
         return jsonify(error='Save authorization expired or invalid. Reopen the viewer.'), 403
-    if token_data != [current_user.get_id(), dataset_id, acquisition]:
+    if token_data != copy_token_data(dataset_id, copy, acquisition):
         return jsonify(error='Save authorization does not match this dataset.'), 403
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         abort(400, description='Expected JSON with channels.')
     try:
-        root = dataset_directory(dataset)
+        root = dataset_directory(dataset, copy)
         group, _ = load_group(root, acquisition)
         path = save_gains(root, group, body.get('channels'))
     except MosaicError as exc:
@@ -431,21 +517,23 @@ def save_brightness(dataset_id, acquisition):
 @login_required
 def open_virtual_stitched(dataset_id):
     dataset = mosaic_dataset(dataset_id)
+    copy = request.form.get('copy')
     try:
         token_data = virtual_zarr_token_serializer().loads(
             request.form.get('token', ''), max_age=VIRTUAL_ZARR_TOKEN_MAX_AGE)
     except BadSignature:
         abort(403, description='View authorization expired or invalid. Reload the edit page.')
-    if token_data != [current_user.get_id(), dataset_id]:
+    if token_data != copy_token_data(dataset_id, copy):
         abort(403, description='View authorization does not match this dataset.')
     try:
-        root, _ = prepare_virtual_mosaic(dataset)
+        root, _ = (prepare_virtual_mosaic(dataset, copy) if copy is not None
+                   else prepare_virtual_mosaic(dataset))
     except MosaicError as exc:
         flash(str(exc), 'danger')
-        return redirect(url_for('edit_dataset', dataset_id=dataset_id))
+        return redirect(edit_copy_url(dataset_id, copy))
     except OSError as exc:
         flash(f'Could not prepare the virtual stitched store: {exc}', 'danger')
-        return redirect(url_for('edit_dataset', dataset_id=dataset_id))
+        return redirect(edit_copy_url(dataset_id, copy))
     token = virtual_zarr_data_token(dataset_id, str(root))
     return redirect(f"{settings.VIRTUAL_ZARR_SERVICE_PATH.rstrip('/')}/"
                     f"datasets/{dataset_id}/viewer?token={token}")
@@ -464,34 +552,36 @@ def imaris_export_python(group):
 @login_required
 def export_dataset_to_imaris(dataset_id):
     dataset = mosaic_dataset(dataset_id)
+    copy = request.form.get('copy')
     try:
         token_data = imaris_export_token_serializer().loads(
             request.form.get('token', ''), max_age=VIRTUAL_ZARR_TOKEN_MAX_AGE)
     except BadSignature:
         abort(403, description='Export authorization expired or invalid. Reload the edit page.')
-    if token_data != [current_user.get_id(), dataset_id]:
+    if token_data != copy_token_data(dataset_id, copy):
         abort(403, description='Export authorization does not match this dataset.')
 
     try:
-        root, group = prepare_virtual_mosaic(dataset)
+        root, group = (prepare_virtual_mosaic(dataset, copy) if copy is not None
+                       else prepare_virtual_mosaic(dataset))
         acquisition_name = group['name'] if group['name'] != '.' else root.name
         base_name = re.sub(r'[^A-Za-z0-9._-]+', '_',
                            acquisition_name.removesuffix('.ome.zarr'))
         output = root / 'virtual_ims' / f'{base_name}.ims'
         if output.exists():
             flash(f'Imaris export already exists: {output}', 'warning')
-            return redirect(url_for('edit_dataset', dataset_id=dataset_id))
+            return redirect(edit_copy_url(dataset_id, copy))
 
-        job_name = f'imaris_{dataset_id:05d}'
+        job_name = f'imaris_{dataset_id:05d}' + (f'_{copy}' if copy else '')
         queued = subprocess.run(
             ['squeue', '--noheader', f'--user={getpass.getuser()}',
              f'--name={job_name}', '--format=%i'], capture_output=True, text=True)
         if queued.returncode != 0:
             flash(f'Could not check Imaris export jobs: {queued.stderr.strip()}', 'danger')
-            return redirect(url_for('edit_dataset', dataset_id=dataset_id))
+            return redirect(edit_copy_url(dataset_id, copy))
         if queued.stdout.strip():
             flash(f'Imaris export already queued or running for dataset {dataset_id}.', 'warning')
-            return redirect(url_for('edit_dataset', dataset_id=dataset_id))
+            return redirect(edit_copy_url(dataset_id, copy))
 
         scripts_dir = os.path.join(settings.IMARIS_EXPORT_JOBS_DIR, 'scripts')
         logs_dir = os.path.join(settings.IMARIS_EXPORT_JOBS_DIR, 'logs')
@@ -538,7 +628,7 @@ exec {shlex.quote(export_python)} -u {shlex.quote(launcher)} \\
         flash(str(exc), 'danger')
     except OSError as exc:
         flash(f'Could not prepare or submit Imaris export: {exc}', 'danger')
-    return redirect(url_for('edit_dataset', dataset_id=dataset_id))
+    return redirect(edit_copy_url(dataset_id, copy))
 
 
 @app.route('/datasets/<int:dataset_id>/restart', methods=['POST'])

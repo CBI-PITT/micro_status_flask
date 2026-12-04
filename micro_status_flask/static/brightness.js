@@ -117,7 +117,8 @@
         source.getTileUrl = (level, x, y) => `${config.image_root}/${channelIndex}/${i}/${level}/${x}/${y}.png` +
             `?z=${zInput.value}&lo=${lowInput.value}&hi=${highInput.value}` +
             `&gain=${gains[channelIndex][i]}&flip_x=${Number(data.flip_x)}` +
-            `&flip_y=${Number(data.flip_y)}`;
+            `&flip_y=${Number(data.flip_y)}` +
+            (config.copy ? `&copy=${encodeURIComponent(config.copy)}` : '');
         return source;
     }
 
@@ -222,7 +223,10 @@
                 new URLSearchParams(window.location.search).get('acquisition') || '0';
             return;
         }
-        window.location.href = `${config.viewer_url}?acquisition=${acquisitionSelector.value}`;
+        const url = new URL(config.viewer_url, window.location.href);
+        url.searchParams.set('acquisition', acquisitionSelector.value);
+        if (config.copy) url.searchParams.set('copy', config.copy);
+        window.location.href = url.href;
     });
     document.getElementById('channel').addEventListener('change', event => {
         channelIndex = Number(event.target.value);

@@ -48,6 +48,17 @@ def dataset(tmp_path):
     return tmp_path
 
 
+def _collapse_stage_translations(acquisition):
+    for path in acquisition.glob('*.ome.zarr/.zattrs'):
+        attrs = json.loads(path.read_text())
+        for level in attrs['multiscales'][0]['datasets']:
+            for transform in level['coordinateTransformations']:
+                if transform['type'] == 'translation':
+                    transform['translation'] = [0, 0, 0]
+        path.write_text(json.dumps(attrs))
+    mosaic._cached_group.cache_clear()
+
+
 def test_stage_geometry_and_shared_channel_manifest(dataset):
     assert len(mosaic.list_acquisitions(dataset)) == 1
     group, saved = mosaic.load_group(dataset, 0)
@@ -155,6 +166,55 @@ def test_manifest_is_only_reused_for_matching_acquisition(dataset):
     manifest['channels'][1]['tiles'][0] = '../somewhere-else.ome.zarr'
     path.write_text(json.dumps(manifest))
     assert mosaic.load_group(dataset, 0)[1] is None
+
+
+def test_saved_manifest_locates_tiles_with_collapsed_stage_positions(dataset):
+    group, _ = mosaic.load_group(dataset, 0)
+    positions = [position.copy() for position in group['stage_positions']]
+    positions[1][2] += 3
+    manifest_path = mosaic.save_positions(dataset, group, positions)
+    original = manifest_path.read_text()
+    _collapse_stage_translations(dataset / 'scan.ome.zarr')
+
+    group, manifest = mosaic.load_group(dataset, 0)
+    assert (group['rows'], group['cols']) == (2, 2)
+    assert group['stage_positions'] == positions
+    assert manifest['positions_zyx'] == positions
+    assert mosaic.view_data(dataset, group, manifest)['positions_zyx'] == positions
+    assert manifest_path.read_text() == original
+
+
+@pytest.mark.parametrize('invalid', ('missing', 'wrong_grid', 'wrong_tile', 'wrong_positions'))
+def test_collapsed_stage_requires_matching_manifest(dataset, invalid):
+    group, _ = mosaic.load_group(dataset, 0)
+    if invalid != 'missing':
+        path = mosaic.save_positions(dataset, group, group['stage_positions'])
+        data = json.loads(path.read_text())
+        if invalid == 'wrong_grid':
+            data['rows'] = 3
+            data['cols'] = 2
+        elif invalid == 'wrong_tile':
+            data['channels'][0]['tiles'][0] = '../other.ome.zarr'
+        else:
+            data['positions_zyx'].pop()
+        path.write_text(json.dumps(data))
+    _collapse_stage_translations(dataset / 'scan.ome.zarr')
+
+    with pytest.raises(mosaic.MosaicError, match='rectangular tile grid'):
+        mosaic.load_group(dataset, 0)
+
+
+def test_collapsed_stage_still_checks_tile_geometry(dataset):
+    group, _ = mosaic.load_group(dataset, 0)
+    mosaic.save_positions(dataset, group, group['stage_positions'])
+    _collapse_stage_translations(dataset / 'scan.ome.zarr')
+    path = dataset / 'scan.ome.zarr' / 'Mag8_Tile1_Ch488_Sh0.ome.zarr' / '.zattrs'
+    attrs = json.loads(path.read_text())
+    attrs['multiscales'][0]['datasets'][0]['coordinateTransformations'][0]['scale'][1] = 2
+    path.write_text(json.dumps(attrs))
+
+    with pytest.raises(mosaic.MosaicError, match='Tile sizes'):
+        mosaic.load_group(dataset, 0)
 
 
 def test_single_channel_manifest(dataset):

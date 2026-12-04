@@ -16,6 +16,8 @@ from pathlib import Path
 from statistics import median
 from threading import BoundedSemaphore
 
+import settings
+
 TILE_SIZE = 512
 TILE_NAME = re.compile(r"(?:^|_)Tile(\d+)(?:_|\.)", re.IGNORECASE)
 CHANNEL_NAME = re.compile(r"(?:^|_)Ch([A-Za-z0-9]+)(?:_|\.)", re.IGNORECASE)
@@ -28,13 +30,42 @@ class MosaicError(ValueError):
     """A dataset cannot be used as a MesoSPIM tile mosaic."""
 
 
-def dataset_directory(dataset):
+def dataset_copy_roots(dataset):
+    """The four fixed locations a dataset can occupy; never accept a client path."""
+    fast_base = Path(settings.FASTSTORE_ACQUISITION_FOLDER).resolve()
+    hive_base = Path(settings.HIVE_ACQUISITION_FOLDER).resolve()
+    fast = Path(dataset.path_on_fast_store or '')
+    hive = Path(dataset.path_on_hive or '')
+    roots = {}
+    if (fast.is_absolute() and fast.resolve() != fast_base
+            and fast.resolve().is_relative_to(fast_base)):
+        roots['faststore_raw'] = fast.resolve()
+        roots['faststore_decon'] = fast.resolve() / 'decon'
+        if not hive.is_absolute():
+            hive = hive_base / fast.resolve().relative_to(fast_base)
+    if (hive.is_absolute() and hive.resolve() != hive_base
+            and hive.resolve().is_relative_to(hive_base)):
+        roots['hive_raw'] = hive.resolve()
+        roots['hive_decon'] = hive.resolve() / 'decon'
+    return roots
+
+
+def dataset_directory(dataset, copy=None):
+    if copy is not None:
+        roots = dataset_copy_roots(dataset)
+        if copy not in roots:
+            raise MosaicError('Unknown or invalid dataset copy.')
+        path = roots[copy]
+        base = Path(settings.FASTSTORE_ACQUISITION_FOLDER if copy.startswith('faststore_')
+                    else settings.HIVE_ACQUISITION_FOLDER).resolve()
+        if path.is_dir() and path.resolve().is_relative_to(base):
+            return path.resolve()
+        raise MosaicError('The selected dataset copy is no longer accessible.')
+
     paths = (dataset.path_on_hive, dataset.path_on_fast_store) if dataset.moved else (
         dataset.path_on_fast_store, dataset.path_on_hive
     )
     # Some older records retain only the original FastStore path after a move.
-    import settings
-
     fast_path = dataset.path_on_fast_store or ''
     if fast_path.startswith(settings.FASTSTORE_ACQUISITION_FOLDER):
         inferred_hive = fast_path.replace(settings.FASTSTORE_ACQUISITION_FOLDER,
@@ -220,6 +251,14 @@ def _layout(tiles):
     return rows, cols, positions
 
 
+def _collapsed_stage_positions(tiles):
+    """All tiles have the same XY translation, so stage data cannot locate them."""
+    first = tiles[0]['levels'][0]['translation'][1:]
+    return len(tiles) > 1 and all(
+        tile['levels'][0]['translation'][1:] == first for tile in tiles[1:]
+    )
+
+
 def _manifest_tiles(root, group):
     channels = group['channels']
     if len(channels) == 1:
@@ -240,7 +279,11 @@ def _matching_manifest(root, group):
         data = json.loads(path.read_text(encoding='utf-8'))
         if not isinstance(data, dict):
             return None
-        if data.get('rows') != group['rows'] or data.get('cols') != group['cols']:
+        rows, cols = data.get('rows'), data.get('cols')
+        if (type(rows) is not int or type(cols) is not int or rows < 1 or cols < 1
+                or rows * cols != len(group['channels'][0]['tiles'])):
+            return None
+        if group['rows'] is not None and (rows != group['rows'] or cols != group['cols']):
             return None
         expected = _manifest_tiles(root, group)
         if 'tiles' in expected:
@@ -301,7 +344,11 @@ def _group(root, acquisition):
     if not channels:
         raise MosaicError('No MesoSPIM OME-Zarr tiles found.')
     tiles = channels[0]['tiles']
-    rows, cols, stage_positions = _layout(tiles)
+    collapsed = _collapsed_stage_positions(tiles)
+    if collapsed:
+        rows = cols = stage_positions = None
+    else:
+        rows, cols, stage_positions = _layout(tiles)
     # Tiles may differ in z-plane count (acquisitions stopped and resumed);
     # y/x sizes, axes, pixel type and level-0 voxel scale must still match.
     signature = [(tile['levels'][0]['shape'][-2:], tile['axes'], tile['dtype'],
@@ -316,12 +363,16 @@ def _group(root, acquisition):
             for other in channel['tiles']
         ):
             raise MosaicError('All channels must have matching tiles and voxel geometry.')
-        other_rows, other_cols, other_positions = _layout(channel['tiles'])
-        if (other_rows, other_cols) != (rows, cols) or any(
-            abs(other_positions[i][axis] - stage_positions[i][axis]) > 5
-            for i in range(len(tiles)) for axis in (1, 2)
-        ):
-            raise MosaicError('Channel tile numbers must share the same stage grid.')
+        if collapsed:
+            if not _collapsed_stage_positions(channel['tiles']):
+                raise MosaicError('Channel tile numbers must share the same stage grid.')
+        else:
+            other_rows, other_cols, other_positions = _layout(channel['tiles'])
+            if (other_rows, other_cols) != (rows, cols) or any(
+                abs(other_positions[i][axis] - stage_positions[i][axis]) > 5
+                for i in range(len(tiles)) for axis in (1, 2)
+            ):
+                raise MosaicError('Channel tile numbers must share the same stage grid.')
     result = {'folder': folder, 'name': str(folder.relative_to(root)), 'channels': channels,
               'rows': rows, 'cols': cols, 'stage_positions': stage_positions}
     return result
@@ -336,6 +387,11 @@ def load_group(root, acquisition):
     root = Path(root)
     group = _cached_group(str(root), acquisition, int(time.time() // 60))
     manifest = _matching_manifest(root, group)
+    if group['rows'] is None:
+        if manifest is None:
+            raise MosaicError('Stage positions do not form a rectangular tile grid.')
+        group = {**group, 'rows': manifest['rows'], 'cols': manifest['cols'],
+                 'stage_positions': manifest['positions_zyx']}
     return group, manifest
 
 

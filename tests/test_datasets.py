@@ -398,6 +398,7 @@ def test_imaris_export_submits_quoted_job_and_leaves_database_unchanged(
         commit()
         dataset_id = ds.id
     monkeypatch.setattr(app_module.settings, 'IMARIS_EXPORT_JOBS_DIR', str(tmp_path / 'jobs'))
+    monkeypatch.setattr(app_module.settings, 'FASTSTORE_ACQUISITION_FOLDER', str(tmp_path) + '/')
     monkeypatch.setattr(app_module, 'prepare_virtual_mosaic',
                         lambda dataset: (root, {'name': 'scan.ome.zarr',
                                                 'channels': [{'tiles': tiles}]}))

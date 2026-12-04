@@ -4,7 +4,8 @@
 <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
     <div>
         <h2 class="mb-1">Align OME-Zarr tiles: {{ dataset.name }}</h2>
-        <a href="{{ url_for('edit_dataset', dataset_id=dataset.id) }}">Back to dataset</a>
+        <a href="{{ url_for('edit_dataset', dataset_id=dataset.id, copy=copy) }}">Back to dataset</a>
+        <p class="small text-muted text-break mb-0">{{ copy_path }}</p>
     </div>
     <button id="save-positions" type="button" class="btn btn-primary">Save positions</button>
 </div>
@@ -59,8 +60,9 @@
 <script id="mosaic-config" type="application/json">{{ {
     'data': data,
     'image_root': url_for('mosaic_view', dataset_id=dataset.id) ~ '/tiles/' ~ acquisition,
-    'save_url': url_for('save_mosaic_positions', dataset_id=dataset.id, acquisition=acquisition),
+    'save_url': url_for('save_mosaic_positions', dataset_id=dataset.id, acquisition=acquisition, copy=copy),
     'viewer_url': url_for('mosaic_view', dataset_id=dataset.id),
+    'copy': copy,
     'csrf_token': csrf_token
 }|tojson }}</script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/openseadragon/4.1.1/openseadragon.min.js"></script>

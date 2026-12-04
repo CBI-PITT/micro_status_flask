@@ -72,6 +72,17 @@ def _write_tiles(tmp_path, zarr_format):
     return tmp_path
 
 
+def _zero_stage_translations(acquisition):
+    for tile in acquisition.glob('*.ome.zarr/.zattrs'):
+        attrs = json.loads(tile.read_text())
+        for level in attrs['multiscales'][0]['datasets']:
+            for transform in level['coordinateTransformations']:
+                if transform['type'] == 'translation':
+                    transform['translation'] = [0, 0, 0]
+        tile.write_text(json.dumps(attrs))
+    mosaic._cached_group.cache_clear()
+
+
 @pytest.fixture
 def dataset(tmp_path):
     return _write_tiles(tmp_path, 2)
@@ -110,6 +121,8 @@ def _app_client(dataset, monkeypatch):
     monkeypatch.setattr(app_module, 'CLNumber',
                         SimpleNamespace(query=_FakeQuery(None), name='name'))
     monkeypatch.setattr(app_module.settings, 'VIRTUAL_ZARR_SERVICE_PATH', '/virtual-zarr')
+    monkeypatch.setattr(app_module.settings, 'FASTSTORE_ACQUISITION_FOLDER',
+                        str(dataset.parent) + '/')
     monkeypatch.setitem(app_module.app.config, 'TESTING', True)
     monkeypatch.setitem(app_module.app.config, 'SESSION_COOKIE_SECURE', False)
     return app_module, app_module.app.test_client()
@@ -138,7 +151,8 @@ def test_edit_page_shows_button(app_client):
     assert 'View virtually stitched tiles' in html
     match = re.search(r'name="token" value="([^"]+)"', html)
     assert match
-    assert app_module.virtual_zarr_token_serializer().loads(match.group(1)) == ['CBI_Admin', 1]
+    assert app_module.virtual_zarr_token_serializer().loads(match.group(1)) == [
+        'CBI_Admin', 1, 'faststore_raw']
 
 
 def test_open_requires_valid_token(app_client):
@@ -235,7 +249,8 @@ def test_edit_page_shows_button_v3(v3_app_client):
     assert 'View virtually stitched tiles' in html
     match = re.search(r'name="token" value="([^"]+)"', html)
     assert match
-    assert app_module.virtual_zarr_token_serializer().loads(match.group(1)) == ['CBI_Admin', 1]
+    assert app_module.virtual_zarr_token_serializer().loads(match.group(1)) == [
+        'CBI_Admin', 1, 'faststore_raw']
 
 
 @needs_zarr_v3
@@ -298,6 +313,38 @@ def test_open_reuses_matching_manifest(app_client, dataset):
     assert (dataset / 'mosaic.json').read_text() == before
 
 
+def test_decon_virtual_view_reuses_manifest_with_zeroed_stage(tmp_path, monkeypatch):
+    fast = tmp_path / 'fast' / 'dataset'
+    decon = fast / 'decon'
+    decon.mkdir(parents=True)
+    _write_tiles(decon, 2)
+    group, _ = mosaic.load_group(decon, 0)
+    positions = [position.copy() for position in group['stage_positions']]
+    positions[1][2] += 3
+    path = mosaic.save_positions(decon, group, positions)
+    original = path.read_text()
+    _zero_stage_translations(decon / 'scan.ome.zarr')
+
+    app_module, client = _app_client(fast, monkeypatch)
+    _login(client)
+    response = client.post('/datasets/1/virtual_stitched', data={
+        'copy': 'faststore_decon',
+        'token': app_module.virtual_zarr_token_serializer().dumps(
+            ['CBI_Admin', 1, 'faststore_decon']),
+    })
+    assert response.status_code == 302
+    assert urlparse(response.headers['Location']).path == '/virtual-zarr/datasets/1/viewer'
+    assert path.read_text() == original
+    assert not (fast / 'mosaic.json').exists()
+    aligned = client.get('/datasets/1/mosaic?copy=faststore_decon')
+    assert aligned.status_code == 200
+    config = json.loads(re.search(
+        r'<script id="mosaic-config" type="application/json">(.*?)</script>',
+        aligned.get_data(as_text=True), re.S).group(1))
+    assert config['data']['saved'] is True
+    assert config['data']['positions_zyx'] == positions
+
+
 def test_open_uses_manifest_acquisition(app_client, dataset):
     app_module, client = app_client
     shutil.copytree(dataset / 'scan.ome.zarr', dataset / 'second.ome.zarr')
@@ -326,6 +373,23 @@ def test_imaris_manifest_preparation_reuses_saved_acquisition(dataset):
     assert root == dataset
     assert selected['name'] == 'second.ome.zarr'
     assert (dataset / 'mosaic.json').read_text() == before
+
+
+def test_manifest_acquisition_is_selected_after_unusable_stage_grid(dataset):
+    import app as app_module
+
+    group, _ = mosaic.load_group(dataset, 0)
+    path = mosaic.save_positions(dataset, group, group['stage_positions'])
+    original = path.read_text()
+    other = dataset / 'earlier.ome.zarr'
+    shutil.copytree(dataset / 'scan.ome.zarr', other)
+    _zero_stage_translations(other)
+
+    stub = SimpleNamespace(path_on_fast_store=str(dataset), path_on_hive=None, moved=False)
+    root, selected = app_module.prepare_virtual_mosaic(stub)
+    assert root == dataset
+    assert selected['name'] == 'scan.ome.zarr'
+    assert path.read_text() == original
 
 
 def test_imaris_manifest_preparation_creates_stage_positions(dataset):
@@ -383,3 +447,161 @@ def test_open_non_mesospim_404(dataset, monkeypatch):
         '/datasets/1/virtual_stitched',
         data={'token': app_module.virtual_zarr_token_serializer().dumps(['CBI_Admin', 1])})
     assert response.status_code == 404
+
+
+def test_copy_tools_use_only_the_selected_root(tmp_path, monkeypatch):
+    fast_base = tmp_path / 'fast'
+    hive_base = tmp_path / 'hive'
+    fast = fast_base / 'dataset'
+    hive = hive_base / 'dataset'
+    for root in (fast, hive, fast / 'decon', hive / 'decon'):
+        root.mkdir(parents=True)
+        _write_tiles(root, 2)
+
+    app_module, client = _app_client(fast, monkeypatch)
+    monkeypatch.setattr(app_module.settings, 'HIVE_ACQUISITION_FOLDER', str(hive_base) + '/')
+    stub = app_module.Dataset.query._item
+    stub.path_on_hive = str(hive)
+    stub.moved = True
+    stub.moving = False
+    _login(client)
+
+    edit = client.get('/datasets/1/edit').get_data(as_text=True)
+    for key in ('faststore_raw', 'hive_raw', 'faststore_decon', 'hive_decon'):
+        assert f'data-dataset-copy="{key}"' in edit
+        assert f'copy={key}' in edit
+    assert re.search(r'id="tab-hive_raw"[^>]+aria-selected="true"', edit)
+    assert edit.count('View virtually stitched tiles') == 4
+    assert edit.count('Restart Processing') == 1
+    assert edit.count('Move To Hive') == 1
+
+    response = client.get('/datasets/1/mosaic?copy=faststore_decon')
+    config = json.loads(re.search(
+        r'<script id="mosaic-config" type="application/json">(.*?)</script>',
+        response.get_data(as_text=True), re.S).group(1))
+    assert config['copy'] == 'faststore_decon'
+    assert config['save_url'].endswith('?copy=faststore_decon')
+    positions = config['data']['positions_zyx']
+    wrong_copy = client.post('/datasets/1/mosaic/positions/0?copy=hive_decon',
+                             json={'positions_zyx': positions},
+                             headers={'X-CSRF-Token': config['csrf_token']})
+    assert wrong_copy.status_code == 403
+    assert client.get('/datasets/1/mosaic/tiles/0/0/0/0/0.png'
+                      '?z=2&lo=0&hi=200&copy=faststore_decon').status_code == 200
+    assert client.post(config['save_url'], json={'positions_zyx': positions},
+                       headers={'X-CSRF-Token': config['csrf_token']}).status_code == 200
+    assert (fast / 'decon' / 'mosaic.json').exists()
+    assert not (fast / 'mosaic.json').exists()
+    assert not (hive / 'decon' / 'mosaic.json').exists()
+
+    response = client.get('/datasets/1/brightness?copy=hive_raw')
+    config = json.loads(re.search(
+        r'<script id="brightness-config" type="application/json">(.*?)</script>',
+        response.get_data(as_text=True), re.S).group(1))
+    assert config['copy'] == 'hive_raw'
+    assert client.get('/datasets/1/brightness/tiles/0/0/0/0/0/0.png'
+                      '?z=2&lo=0&hi=200&copy=hive_raw').status_code == 200
+    channels = [{'name': name, 'gains': [1.0] * 4} for name in config['data']['channels']]
+    assert client.post(config['save_url'], json={'channels': channels},
+                       headers={'X-CSRF-Token': config['csrf_token']}).status_code == 200
+    assert (hive / 'gain.json').exists()
+    assert not (fast / 'gain.json').exists()
+
+    token = app_module.virtual_zarr_token_serializer().dumps(
+        ['CBI_Admin', 1, 'hive_decon'])
+    assert client.post('/datasets/1/virtual_stitched',
+                       data={'token': token, 'copy': 'faststore_decon'}).status_code == 403
+    opened = client.post('/datasets/1/virtual_stitched',
+                         data={'token': token, 'copy': 'hive_decon'})
+    encoded = parse_qs(urlparse(opened.headers['Location']).query)['token'][0].split('.', 1)[0]
+    assert base64.urlsafe_b64decode(encoded).decode().split('|', 2)[2] == str(hive / 'decon')
+    assert (hive / 'decon' / 'mosaic.json').exists()
+    assert not (hive / 'mosaic.json').exists()
+
+
+def test_restore_faststore_decon_after_move(tmp_path, monkeypatch):
+    fast_base = tmp_path / 'fast'
+    fast_base.mkdir()
+    fast = fast_base / 'dataset'
+    trash_base = tmp_path / 'trash'
+    trashed_decon = trash_base / 'dataset' / 'decon'
+    trashed_decon.mkdir(parents=True)
+    _write_tiles(trashed_decon, 2)
+
+    app_module, client = _app_client(fast, monkeypatch)
+    monkeypatch.setattr(app_module.settings, 'DECON_TRASH_LOCATION', str(trash_base))
+    stub = app_module.Dataset.query._item
+    stub.moving = False
+    _login(client)
+    token = app_module.restore_decon_token_serializer().dumps(
+        ['CBI_Admin', 1, 'scan.ome.zarr'])
+    route = '/datasets/1/restore_decon'
+    data = {'token': token, 'acquisition': 'scan.ome.zarr'}
+    assert client.post(route, data={'acquisition': 'scan.ome.zarr'}).status_code == 403
+
+    edit = client.get('/datasets/1/edit').get_data(as_text=True)
+    assert 'Decon in FastStore trash' in edit
+    assert 'Restore to FastStore' in edit
+    assert 'disabled' in edit
+    assert 'Wait for the dataset move' in client.post(
+        route, data=data, follow_redirects=True).get_data(as_text=True)
+    assert not fast.exists()
+
+    stub.moved = True
+    stub.moving = True
+    assert 'Wait for the dataset move' in client.post(
+        route, data=data, follow_redirects=True).get_data(as_text=True)
+    stub.moving = False
+    assert client.post(route, data={'token': token, 'acquisition': 'other.ome.zarr'}).status_code == 403
+    traversal = '../scan.ome.zarr'
+    traversal_token = app_module.restore_decon_token_serializer().dumps(
+        ['CBI_Admin', 1, traversal])
+    assert 'no longer in FastStore trash' in client.post(
+        route, data={'token': traversal_token, 'acquisition': traversal},
+        follow_redirects=True).get_data(as_text=True)
+    response = client.post(route, data=data, follow_redirects=True)
+    assert 'Restored decon acquisition' in response.get_data(as_text=True)
+    assert (fast / 'decon' / 'scan.ome.zarr').is_dir()
+    assert not (trashed_decon / 'scan.ome.zarr').exists()
+    assert stub.moved is True
+    assert 'data-dataset-copy="faststore_decon"' in response.get_data(as_text=True)
+    assert 'data-dataset-copy="faststore_raw"' not in response.get_data(as_text=True)
+    assert 'View virtually stitched tiles' in response.get_data(as_text=True)
+
+    _write_tiles(trashed_decon, 2)
+    conflict = client.post(route, data=data, follow_redirects=True).get_data(as_text=True)
+    assert 'already exists' in conflict
+    assert (trashed_decon / 'scan.ome.zarr').is_dir()
+
+
+def test_imaris_export_scopes_job_to_selected_copy(tmp_path, monkeypatch):
+    fast_base = tmp_path / 'fast'
+    fast = fast_base / 'dataset'
+    decon = fast / 'decon'
+    decon.mkdir(parents=True)
+    _write_tiles(decon, 2)
+    app_module, client = _app_client(fast, monkeypatch)
+    monkeypatch.setattr(app_module.settings, 'IMARIS_EXPORT_JOBS_DIR', str(tmp_path / 'jobs'))
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return __import__('subprocess').CompletedProcess(
+            args, 0, '' if args[0] == 'squeue' else '12345\n', '')
+
+    monkeypatch.setattr(app_module.subprocess, 'run', run)
+    _login(client)
+    token = app_module.imaris_export_token_serializer().dumps(
+        ['CBI_Admin', 1, 'faststore_decon'])
+    assert client.post('/datasets/1/export_imaris',
+                       data={'copy': 'faststore_raw', 'token': token}).status_code == 403
+    result = client.post('/datasets/1/export_imaris',
+                         data={'copy': 'faststore_decon', 'token': token},
+                         follow_redirects=True)
+    assert 'SLURM job 12345' in result.get_data(as_text=True)
+    assert '--name=imaris_00001_faststore_decon' in calls[0]
+    assert '--job-name=imaris_00001_faststore_decon' in calls[1]
+    script = Path(calls[1][-1]).read_text()
+    assert str(decon / 'mosaic.json') in script
+    assert str(decon / 'virtual_ims' / 'scan.ims') in script
+    assert not (fast / 'mosaic.json').exists()

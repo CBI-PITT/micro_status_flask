@@ -110,7 +110,8 @@
         );
         source.getTileUrl = (level, x, y) => `${config.image_root}/${i}/${level}/${x}/${y}.png` +
             `?z=${zInput.value}&lo=${lowInput.value}&hi=${highInput.value}` +
-            `&flip_x=${Number(flipX)}&flip_y=${Number(flipY)}`;
+            `&flip_x=${Number(flipX)}&flip_y=${Number(flipY)}` +
+            (config.copy ? `&copy=${encodeURIComponent(config.copy)}` : '');
         return source;
     }
 
@@ -302,7 +303,10 @@
             selector.value = new URLSearchParams(window.location.search).get('acquisition') || '0';
             return;
         }
-        window.location.href = `${config.viewer_url}?acquisition=${selector.value}`;
+        const url = new URL(config.viewer_url, window.location.href);
+        url.searchParams.set('acquisition', selector.value);
+        if (config.copy) url.searchParams.set('copy', config.copy);
+        window.location.href = url.href;
     });
     window.addEventListener('beforeunload', event => {
         if (dirty) {
