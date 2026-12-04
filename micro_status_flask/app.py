@@ -584,9 +584,8 @@ def export_dataset_to_imaris(dataset_id):
             return redirect(edit_copy_url(dataset_id, copy))
 
         scripts_dir = os.path.join(settings.IMARIS_EXPORT_JOBS_DIR, 'scripts')
-        logs_dir = os.path.join(settings.IMARIS_EXPORT_JOBS_DIR, 'logs')
         os.makedirs(scripts_dir, exist_ok=True)
-        os.makedirs(logs_dir, exist_ok=True)
+        os.makedirs(output.parent, exist_ok=True)
         manifest_path = root / 'mosaic.json'
         export_python, source_cache_gib = imaris_export_python(group)
         launcher = os.path.join(os.path.dirname(__file__), 'imaris_export_job.py')
@@ -611,7 +610,7 @@ exec {shlex.quote(export_python)} -u {shlex.quote(launcher)} \\
                                          delete=False) as handle:
             handle.write(script)
             script_path = handle.name
-        log_pattern = os.path.join(logs_dir, f'{job_name}_%j.log')
+        log_pattern = str(output.parent / f'{job_name}_%j.log')
         submitted = subprocess.run(
             ['sbatch', '--parsable', '--partition=ai', '--cpus-per-task=36',
              '--mem=250G', f'--job-name={job_name}',

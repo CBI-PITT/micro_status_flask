@@ -601,6 +601,10 @@ def test_imaris_export_scopes_job_to_selected_copy(tmp_path, monkeypatch):
     assert 'SLURM job 12345' in result.get_data(as_text=True)
     assert '--name=imaris_00001_faststore_decon' in calls[0]
     assert '--job-name=imaris_00001_faststore_decon' in calls[1]
+    log_pattern = decon / 'virtual_ims' / 'imaris_00001_faststore_decon_%j.log'
+    assert f'--output={log_pattern}' in calls[1]
+    assert f'--error={log_pattern}' in calls[1]
+    assert log_pattern.parent.is_dir()
     script = Path(calls[1][-1]).read_text()
     assert str(decon / 'mosaic.json') in script
     assert str(decon / 'virtual_ims' / 'scan.ims') in script

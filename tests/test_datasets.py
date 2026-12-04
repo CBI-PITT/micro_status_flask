@@ -2,6 +2,7 @@ import shlex
 import subprocess
 import sys
 from datetime import datetime, timedelta
+from html import unescape
 from pathlib import Path
 
 import pytest
@@ -428,8 +429,12 @@ def test_imaris_export_submits_quoted_job_and_leaves_database_unchanged(
     sbatch_args = calls[1][0]
     assert {'--parsable', '--partition=ai', '--cpus-per-task=36', '--mem=250G',
             f'--job-name=imaris_{dataset_id:05d}'}.issubset(sbatch_args)
-    assert any(arg.endswith(f'/logs/imaris_{dataset_id:05d}_%j.log')
-               for arg in sbatch_args if arg.startswith('--output='))
+    log_pattern = root / 'virtual_ims' / f'imaris_{dataset_id:05d}_%j.log'
+    assert f'--output={log_pattern}' in sbatch_args
+    assert f'--error={log_pattern}' in sbatch_args
+    assert (root / 'virtual_ims').is_dir()
+    assert str(log_pattern).replace('%j', '12345') in unescape(response.get_data(as_text=True))
+    assert Path(sbatch_args[-1]).parent == tmp_path / 'jobs' / 'scripts'
     script = Path(sbatch_args[-1]).read_text()
     assert run_shell(['/bin/bash', '-n', sbatch_args[-1]], capture_output=True).returncode == 0
     assert f'PYIW_PYTHON={shlex.quote(app_module.settings.IMARIS_EXPORT_PYTHON)}' in script

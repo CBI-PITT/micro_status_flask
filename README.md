@@ -259,8 +259,10 @@ bounded 16 GiB (v2) or 32 GiB (v3/mixed) decoded source cache. The shared
 exporter uses partial reads for local v2 Blosc chunks under Zarr 2 and caches
 Z slabs within logical source chunks under Zarr 3, including sharded inputs.
 The completed file is written to `<selected-copy>/virtual_ims/<acquisition>.ims`;
-the exporter refuses to overwrite it. SLURM scripts and logs are under
-`IMARIS_EXPORT_JOBS_DIR`; the page reports the job ID, output and log location.
+the exporter refuses to overwrite it. SLURM scripts are under
+`IMARIS_EXPORT_JOBS_DIR/scripts`, while export logs are written next to the IMS
+file in `<selected-copy>/virtual_ims/`. The page reports the job ID, output and
+log location.
 The existing `imaris_file_path` database field is not changed. Only one job per
 dataset copy can be queued or running at a time for the submitting account.
 
