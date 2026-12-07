@@ -13,7 +13,6 @@ MESOSPIM_PROCESSING_PROJECT = "/h20/home/lab/src/mesospim_utils_zarrv3/mesospim_
 MESOSPIM_PROCESSING_SCRIPT = "/h20/home/lab/src/mesospim_utils_zarrv3/mesospim_utils/mesospim_utils/automated.py"
 IMARIS_EXPORT_PYTHON = "/h20/home/iana/.conda/envs/pyimariswriter/bin/python"
 IMARIS_EXPORT_ZARR3_PYTHON = "/h20/home/iana/.conda/envs/microstatus-neuroglancer/bin/python"
-IMARIS_EXPORT_JOBS_DIR = "/CBI_FastStore/tmp/imaris_export_jobs"
 IMARIS_EXPORT_READER_THREADS = 4
 IMARIS_EXPORT_WRITER_THREADS = 16
 IMARIS_EXPORT_PREFETCHED_BLOCKS = 16

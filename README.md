@@ -178,9 +178,14 @@ one, the viewer cannot infer a tile grid.
 The first channel is shown; the resulting geometry applies to all channels.
 
 The viewer starts at the middle z-plane with low-resolution images. Scroll to
-zoom into the tiles in view and use the z and common contrast sliders. Select
-**Pan** to drag the image or **Move tiles** to drag a tile into coarse alignment;
-in Move mode, dragging the background still pans. In overlapping areas, the
+zoom into the tiles in view and use the z and common contrast sliders. The
+**Overlap view** starts in **Maximum** mode: at each displayed pixel, it shows
+the brighter value from the overlapping tiles on the selected z-plane. Use
+**Blend** to compare the translucent tiles instead. Switching modes composites
+the already loaded images in the browser, without extra tile requests or a
+projection through the z-stack. Select **Pan** to drag the image or **Move tiles**
+to drag a tile into coarse alignment; in Move mode, dragging the background
+still pans. In overlapping areas, the
 topmost tile is selected. Use each tile's arrow buttons to move it one
 highest-resolution pixel at a time (Shift+arrow button moves ten). Click
 **Save positions** to create or update
@@ -259,10 +264,9 @@ bounded 16 GiB (v2) or 32 GiB (v3/mixed) decoded source cache. The shared
 exporter uses partial reads for local v2 Blosc chunks under Zarr 2 and caches
 Z slabs within logical source chunks under Zarr 3, including sharded inputs.
 The completed file is written to `<selected-copy>/virtual_ims/<acquisition>.ims`;
-the exporter refuses to overwrite it. SLURM scripts are under
-`IMARIS_EXPORT_JOBS_DIR/scripts`, while export logs are written next to the IMS
-file in `<selected-copy>/virtual_ims/`. The page reports the job ID, output and
-log location.
+the exporter refuses to overwrite it. The SLURM script and export log are written
+next to the IMS file in `<selected-copy>/virtual_ims/`. The page reports the job
+ID, output and log location.
 The existing `imaris_file_path` database field is not changed. Only one job per
 dataset copy can be queued or running at a time for the submitting account.
 

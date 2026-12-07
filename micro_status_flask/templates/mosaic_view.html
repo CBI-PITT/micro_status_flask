@@ -39,6 +39,14 @@
     </div>
 </div>
 <p class="small mb-2">{{ data.rows }} rows × {{ data.cols }} columns · Displaying {{ data.channels[0] }}{% if data.channels|length > 1 %} (positions will apply to all {{ data.channels|length }} channels){% endif %}. Arrow buttons move one highest-resolution pixel; hold Shift for 10 pixels. Scroll to zoom.</p>
+<div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+    <span class="small">Overlap view:</span>
+    <div class="btn-group btn-group-sm" role="group" aria-label="Overlap display mode">
+        <button id="overlap-maximum" type="button" class="btn btn-outline-primary active" aria-pressed="true">Maximum</button>
+        <button id="overlap-blend" type="button" class="btn btn-outline-primary" aria-pressed="false">Blend</button>
+    </div>
+    <span class="small text-muted">Maximum shows the brighter pixel from either tile at the selected Z-plane; Blend shows translucent tiles.</span>
+</div>
 <div class="d-flex align-items-center gap-2 mb-2">
     <span class="small">Mouse drag:</span>
     <div class="btn-group btn-group-sm" role="group" aria-label="Mouse drag mode">

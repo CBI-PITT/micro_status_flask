@@ -11,6 +11,10 @@
     const zInput = document.getElementById('z-plane');
     const lowInput = document.getElementById('contrast-low');
     const highInput = document.getElementById('contrast-high');
+    const overlapButtons = [
+        [document.getElementById('overlap-maximum'), 'maximum'],
+        [document.getElementById('overlap-blend'), 'blend']
+    ];
     const bounds = data.contrast;
     const step = Number.isInteger(bounds.max) && Number.isInteger(bounds.min)
         ? 1 : Math.max((bounds.max - bounds.min) / 1000, 0.0001);
@@ -38,6 +42,7 @@
     let dirty = false;
     let reloadTimer;
     let moveMode = false;
+    let overlapMode = 'maximum';
     let drag = null;
 
     function message(text, error = false) {
@@ -115,6 +120,22 @@
         return source;
     }
 
+    function applyOverlapMode(image) {
+        image.setOpacity(overlapMode === 'maximum' ? 1 : 0.8);
+        image.setCompositeOperation(overlapMode === 'maximum' ? 'lighten' : null);
+    }
+
+    function setOverlapMode(mode) {
+        overlapMode = mode;
+        for (const [button, value] of overlapButtons) {
+            const active = value === mode;
+            button.classList.toggle('active', active);
+            button.setAttribute('aria-pressed', String(active));
+        }
+        // Compositing happens on the canvas; changing modes reuses loaded PNGs.
+        items.forEach(applyOverlapMode);
+    }
+
     function drawImages(preserveView = false) {
         drag = null;
         const viewportBounds = preserveView && viewer.viewport ? viewer.viewport.getBounds(true) : null;
@@ -128,9 +149,11 @@
                 tileSource: sourceFor(i), x: positions[i][2] / baseWidth,
                 y: positions[i][1] / baseWidth,
                 width: tile.levels.at(-1).width / baseWidth,
-                opacity: 0.8,
+                opacity: overlapMode === 'maximum' ? 1 : 0.8,
+                compositeOperation: overlapMode === 'maximum' ? 'lighten' : null,
                 success: event => {
                     items[i] = event.item;
+                    applyOverlapMode(event.item);
                     const overlay = makeOverlay(i);
                     overlays[i] = overlay;
                     viewer.addOverlay({ element: overlay, location: centerPoint(i),
@@ -237,6 +260,9 @@
     });
     document.getElementById('pan-mode').addEventListener('click', () => setMode(false));
     document.getElementById('move-mode').addEventListener('click', () => setMode(true));
+    for (const [button, mode] of overlapButtons) {
+        button.addEventListener('click', () => setOverlapMode(mode));
+    }
     document.getElementById('zoom-in').addEventListener('click', () => {
         viewer.viewport.zoomBy(1.5);
         viewer.viewport.applyConstraints();

@@ -581,7 +581,6 @@ def test_imaris_export_scopes_job_to_selected_copy(tmp_path, monkeypatch):
     decon.mkdir(parents=True)
     _write_tiles(decon, 2)
     app_module, client = _app_client(fast, monkeypatch)
-    monkeypatch.setattr(app_module.settings, 'IMARIS_EXPORT_JOBS_DIR', str(tmp_path / 'jobs'))
     calls = []
 
     def run(args, **kwargs):
@@ -605,6 +604,7 @@ def test_imaris_export_scopes_job_to_selected_copy(tmp_path, monkeypatch):
     assert f'--output={log_pattern}' in calls[1]
     assert f'--error={log_pattern}' in calls[1]
     assert log_pattern.parent.is_dir()
+    assert Path(calls[1][-1]).parent == decon / 'virtual_ims'
     script = Path(calls[1][-1]).read_text()
     assert str(decon / 'mosaic.json') in script
     assert str(decon / 'virtual_ims' / 'scan.ims') in script

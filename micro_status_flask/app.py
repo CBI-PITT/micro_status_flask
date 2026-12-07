@@ -583,8 +583,6 @@ def export_dataset_to_imaris(dataset_id):
             flash(f'Imaris export already queued or running for dataset {dataset_id}.', 'warning')
             return redirect(edit_copy_url(dataset_id, copy))
 
-        scripts_dir = os.path.join(settings.IMARIS_EXPORT_JOBS_DIR, 'scripts')
-        os.makedirs(scripts_dir, exist_ok=True)
         os.makedirs(output.parent, exist_ok=True)
         manifest_path = root / 'mosaic.json'
         export_python, source_cache_gib = imaris_export_python(group)
@@ -605,7 +603,7 @@ exec {shlex.quote(export_python)} -u {shlex.quote(launcher)} \\
     --max-prefetched-blocks {settings.IMARIS_EXPORT_PREFETCHED_BLOCKS} \\
     --source-cache-gib {source_cache_gib}
 '''
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=scripts_dir,
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=output.parent,
                                          prefix=f'{job_name}_', suffix='.sbatch.sh',
                                          delete=False) as handle:
             handle.write(script)

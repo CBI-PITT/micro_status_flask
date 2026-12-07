@@ -398,7 +398,6 @@ def test_imaris_export_submits_quoted_job_and_leaves_database_unchanged(
         ds = add_dataset(path_on_fast_store=str(root), imaris_file_path='existing.ims')
         commit()
         dataset_id = ds.id
-    monkeypatch.setattr(app_module.settings, 'IMARIS_EXPORT_JOBS_DIR', str(tmp_path / 'jobs'))
     monkeypatch.setattr(app_module.settings, 'FASTSTORE_ACQUISITION_FOLDER', str(tmp_path) + '/')
     monkeypatch.setattr(app_module, 'prepare_virtual_mosaic',
                         lambda dataset: (root, {'name': 'scan.ome.zarr',
@@ -434,7 +433,7 @@ def test_imaris_export_submits_quoted_job_and_leaves_database_unchanged(
     assert f'--error={log_pattern}' in sbatch_args
     assert (root / 'virtual_ims').is_dir()
     assert str(log_pattern).replace('%j', '12345') in unescape(response.get_data(as_text=True))
-    assert Path(sbatch_args[-1]).parent == tmp_path / 'jobs' / 'scripts'
+    assert Path(sbatch_args[-1]).parent == root / 'virtual_ims'
     script = Path(sbatch_args[-1]).read_text()
     assert run_shell(['/bin/bash', '-n', sbatch_args[-1]], capture_output=True).returncode == 0
     assert f'PYIW_PYTHON={shlex.quote(app_module.settings.IMARIS_EXPORT_PYTHON)}' in script
@@ -506,7 +505,6 @@ def test_imaris_export_does_not_duplicate_or_hide_submission_failure(
         ds = add_dataset(path_on_fast_store=str(root))
         commit()
         dataset_id = ds.id
-    monkeypatch.setattr(app_module.settings, 'IMARIS_EXPORT_JOBS_DIR', str(tmp_path / 'jobs'))
     monkeypatch.setattr(app_module, 'prepare_virtual_mosaic',
                         lambda dataset: (root, {'name': 'scan.ome.zarr',
                                                 'channels': [{'tiles': [{'path': root}]}]}))
