@@ -2,6 +2,7 @@ import base64
 import getpass
 import hashlib
 import hmac
+import json
 import os
 import re
 import shlex
@@ -283,8 +284,6 @@ def edit_dataset(dataset_id):
             continue
         copies.append({'key': key, 'label': labels[key], 'path': root,
                        'has_tiles': has_tiles,
-                       'imaris_token': imaris_export_token_serializer().dumps(
-                           copy_token_data(dataset_id, key)),
                        'virtual_token': virtual_zarr_token_serializer().dumps(
                            copy_token_data(dataset_id, key))})
     requested = request.args.get('copy')
@@ -335,27 +334,38 @@ def mosaic_dataset(dataset_id):
     return dataset
 
 
-def prepare_virtual_mosaic(dataset, copy=None):
-    """Reuse aligned tiles, or save stage positions for the first acquisition."""
+def prepare_virtual_mosaic(dataset, copy=None, acquisition=None):
+    """Reuse an aligned manifest, creating stage positions only when none exists."""
     root = dataset_directory(dataset, copy)
     acquisitions = list_acquisitions(root)
     if not acquisitions:
         raise MosaicError('No MesoSPIM OME-Zarr acquisitions were found.')
-    acquisition = 0
-    for index in range(len(acquisitions)):
+    first_group = None
+    first_error = None
+    indices = range(len(acquisitions)) if acquisition is None else (acquisition,)
+    for index in indices:
         try:
-            _, manifest = load_group(root, index)
-        except MosaicError:
-            # A different acquisition may have the saved manifest; retry the
-            # first acquisition below if no matching manifest can be found.
+            group, manifest = load_group(root, index)
+        except MosaicError as exc:
+            # A different acquisition may have the saved manifest.
+            if first_error is None:
+                first_error = exc
             continue
         if manifest is not None:
-            acquisition = index
-            break
-    group, manifest = load_group(root, acquisition)
-    if manifest is None:
-        save_positions(root, group, group['stage_positions'])
-    return root, group
+            return root, group
+        if first_group is None:
+            first_group = group
+    manifest_path = root / 'mosaic.json'
+    if manifest_path.exists():
+        raise MosaicError(
+            f'{manifest_path} already exists but does not match any acquisition in '
+            f'{root}. It was left unchanged. Select the copy/acquisition it references, '
+            'correct its tile paths, or remove/rename it to regenerate positions from '
+            'stage positions.')
+    if first_group is None:
+        raise first_error or MosaicError('No usable MesoSPIM OME-Zarr acquisition was found.')
+    save_positions(root, first_group, first_group['stage_positions'])
+    return root, first_group
 
 
 @app.route('/datasets/<int:dataset_id>/mosaic')
@@ -539,13 +549,83 @@ def open_virtual_stitched(dataset_id):
                     f"datasets/{dataset_id}/viewer?token={token}")
 
 
-def imaris_export_python(group):
+def imaris_export_python(group, selected_channels=None):
     """Use Zarr 3 for any v3 tile; preserve the fast Zarr 2 path otherwise."""
-    for channel in group['channels']:
+    channels = (group['channels'][index] for index in selected_channels
+                ) if selected_channels is not None else group['channels']
+    for channel in channels:
         for tile in channel['tiles']:
             if (tile['path'] / 'zarr.json').is_file():
                 return settings.IMARIS_EXPORT_ZARR3_PYTHON, settings.IMARIS_EXPORT_V3_CACHE_GIB
     return settings.IMARIS_EXPORT_PYTHON, settings.IMARIS_EXPORT_V2_CACHE_GIB
+
+
+@app.route('/datasets/<int:dataset_id>/imaris_export')
+@login_required
+def imaris_export_view(dataset_id):
+    dataset = mosaic_dataset(dataset_id)
+    copy = request.args.get('copy')
+    try:
+        root = dataset_directory(dataset, copy)
+        acquisitions = list_acquisitions(root)
+        if not acquisitions:
+            raise MosaicError('No MesoSPIM OME-Zarr acquisitions were found.')
+        acquisition = request.args.get('acquisition', type=int)
+        if acquisition is None:
+            # Show the acquisition the current export route would use.
+            for index in range(len(acquisitions)):
+                try:
+                    _, manifest = load_group(root, index)
+                except MosaicError:
+                    continue
+                if manifest is not None:
+                    acquisition = index
+                    break
+            if acquisition is None:
+                acquisition = 0
+        group, manifest = load_group(root, acquisition)
+        data = brightness_data(group, manifest, load_gains(root, group))
+        channel_levels = [min(len(tile['levels']) for tile in channel['tiles'])
+                          for channel in group['channels']]
+        levels = range(max(channel_levels))
+        manifest_mismatch = (root / 'mosaic.json').exists() and manifest is None
+    except MosaicError as exc:
+        flash(str(exc), 'danger')
+        return redirect(edit_copy_url(dataset_id, copy))
+    token = imaris_export_token_serializer().dumps(
+        copy_token_data(dataset_id, copy, acquisition))
+    return render_template('imaris_export_view.html', dataset=dataset, data=data,
+                           levels=levels, acquisitions=[str(p.relative_to(root))
+                                                          for p in acquisitions],
+                           acquisition=acquisition, token=token, copy=copy,
+                           copy_path=root, manifest_mismatch=manifest_mismatch,
+                           channel_levels=channel_levels)
+
+
+def imaris_export_selections(form, group):
+    """Validate selections against tile metadata, not browser-provided labels."""
+    channel_count = len(group['channels'])
+    tile_count = len(group['channels'][0]['tiles'])
+    if 'settings' not in form:
+        # Accept existing direct-submit clients with their original defaults.
+        return list(range(channel_count)), 0, []
+    try:
+        channels = [int(value) for value in form.getlist('channels')]
+        level = int(form['level'])
+        zero_tiles = json.loads(form.get('zero_tiles', '[]'))
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise MosaicError('Invalid Imaris export selections.') from exc
+    if (not channels or len(set(channels)) != len(channels)
+            or any(not 0 <= index < channel_count for index in channels)
+            or level < 0 or not isinstance(zero_tiles, list)
+            or any(type(value) is not int or not 0 <= value < tile_count
+                   for value in zero_tiles)
+            or len(set(zero_tiles)) != len(zero_tiles)):
+        raise MosaicError('Invalid Imaris export selections.')
+    if any(level >= len(tile['levels']) for index in channels
+           for tile in group['channels'][index]['tiles']):
+        raise MosaicError('The selected resolution level is unavailable for a channel.')
+    return sorted(channels), level, sorted(zero_tiles)
 
 
 @app.route('/datasets/<int:dataset_id>/export_imaris', methods=['POST'])
@@ -553,21 +633,32 @@ def imaris_export_python(group):
 def export_dataset_to_imaris(dataset_id):
     dataset = mosaic_dataset(dataset_id)
     copy = request.form.get('copy')
+    raw_acquisition = request.form.get('acquisition')
+    try:
+        acquisition = int(raw_acquisition) if raw_acquisition is not None else None
+    except ValueError:
+        abort(400, description='Invalid acquisition index.')
     try:
         token_data = imaris_export_token_serializer().loads(
             request.form.get('token', ''), max_age=VIRTUAL_ZARR_TOKEN_MAX_AGE)
     except BadSignature:
-        abort(403, description='Export authorization expired or invalid. Reload the edit page.')
-    if token_data != copy_token_data(dataset_id, copy):
+        abort(403, description='Export authorization expired or invalid. Reopen the export page.')
+    if token_data != copy_token_data(dataset_id, copy, acquisition):
         abort(403, description='Export authorization does not match this dataset.')
 
     try:
-        root, group = (prepare_virtual_mosaic(dataset, copy) if copy is not None
-                       else prepare_virtual_mosaic(dataset))
+        if acquisition is not None:
+            # Reject malformed settings before creating a stage-position manifest.
+            preview_root = dataset_directory(dataset, copy)
+            preview_group, _ = load_group(preview_root, acquisition)
+            imaris_export_selections(request.form, preview_group)
+        root, group = prepare_virtual_mosaic(dataset, copy, acquisition)
+        channels, level, zero_tiles = imaris_export_selections(request.form, group)
         acquisition_name = group['name'] if group['name'] != '.' else root.name
         base_name = re.sub(r'[^A-Za-z0-9._-]+', '_',
                            acquisition_name.removesuffix('.ome.zarr'))
-        output = root / 'virtual_ims' / f'{base_name}.ims'
+        channel_names = '-'.join(group['channels'][index]['name'] for index in channels)
+        output = root / 'virtual_ims' / f'{base_name}__{channel_names}__L{level}.ims'
         if output.exists():
             flash(f'Imaris export already exists: {output}', 'warning')
             return redirect(edit_copy_url(dataset_id, copy))
@@ -585,7 +676,7 @@ def export_dataset_to_imaris(dataset_id):
 
         os.makedirs(output.parent, exist_ok=True)
         manifest_path = root / 'mosaic.json'
-        export_python, source_cache_gib = imaris_export_python(group)
+        export_python, source_cache_gib = imaris_export_python(group, channels)
         launcher = os.path.join(os.path.dirname(__file__), 'imaris_export_job.py')
         script = f'''#!/bin/bash
 set -euo pipefail
@@ -598,6 +689,8 @@ export LD_LIBRARY_PATH="$PYIW_SITE_PACKAGES/PyImarisWriter:$PYIW_ENV_ROOT/lib:${
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 exec {shlex.quote(export_python)} -u {shlex.quote(launcher)} \\
     {shlex.quote(str(manifest_path))} {shlex.quote(str(output))} \\
+    --level {level} --channel-indices {shlex.quote(','.join(map(str, channels)))} \\
+    --zero-tile-indices {shlex.quote(','.join(map(str, zero_tiles)))} \\
     --reader-threads {settings.IMARIS_EXPORT_READER_THREADS} \\
     --writer-threads {settings.IMARIS_EXPORT_WRITER_THREADS} \\
     --max-prefetched-blocks {settings.IMARIS_EXPORT_PREFETCHED_BLOCKS} \\

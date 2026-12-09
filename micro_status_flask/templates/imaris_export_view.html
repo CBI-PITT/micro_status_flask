@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block content %}
+<link rel="stylesheet" href="{{ url_for('static', filename='mosaic.css') }}">
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <div>
+        <h2 class="mb-1">Export MesoSPIM to Imaris: {{ dataset.name }}</h2>
+        <a href="{{ url_for('edit_dataset', dataset_id=dataset.id, copy=copy) }}">Back to dataset</a>
+        <p class="small text-muted text-break mb-0">{{ copy_path }}</p>
+    </div>
+</div>
+{% if acquisitions|length > 1 %}
+<div class="mb-3">
+    <label for="acquisition" class="form-label">Acquisition</label>
+    <select id="acquisition" class="form-select">
+        {% for name in acquisitions %}
+        <option value="{{ loop.index0 }}" {% if loop.index0 == acquisition %}selected{% endif %}>{{ name }}</option>
+        {% endfor %}
+    </select>
+</div>
+{% else %}
+<p class="small text-muted">{{ data.name }}</p>
+{% endif %}
+{% if manifest_mismatch %}
+<p class="alert alert-warning">The existing mosaic.json does not match this acquisition. It will not be replaced; select the matching acquisition before exporting.</p>
+{% endif %}
+<form method="POST" action="{{ url_for('export_dataset_to_imaris', dataset_id=dataset.id) }}" id="export-form">
+    {% if copy %}<input type="hidden" name="copy" value="{{ copy }}">{% endif %}
+    <input type="hidden" name="acquisition" value="{{ acquisition }}">
+    <input type="hidden" name="token" value="{{ token }}">
+    <input type="hidden" name="settings" value="1">
+    <input type="hidden" name="zero_tiles" id="zero-tiles" value="[]">
+    <fieldset class="mb-3">
+        <legend class="form-label fs-6">Channels to export</legend>
+        {% for name in data.channels %}
+        <label class="form-check form-check-inline">
+            <input class="form-check-input" type="checkbox" name="channels" value="{{ loop.index0 }}" checked>
+            <span class="form-check-label">{{ name }}</span>
+        </label>
+        {% endfor %}
+    </fieldset>
+    <div class="row g-3 align-items-end mb-3">
+        <div class="col-md-5">
+            <label for="level" class="form-label">Source resolution level (IMS full resolution)</label>
+            <select id="level" name="level" class="form-select">
+                {% for level in levels %}
+                <option value="{{ level }}" {% if level == 0 %}selected{% endif %}>{{ level }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-7">
+            <button type="submit" class="btn btn-success">Submit Imaris export</button>
+        </div>
+    </div>
+</form>
+<div class="mb-3">
+    <label for="channel" class="form-label">Preview channel</label>
+    <select id="channel" class="form-select">
+        {% for name in data.channels %}<option value="{{ loop.index0 }}">{{ name }}</option>{% endfor %}
+    </select>
+</div>
+<div class="row g-3 align-items-end mb-3">
+    <div class="col-md-5">
+        <label for="z-plane" class="form-label">Z-plane: <span id="z-value"></span></label>
+        <input id="z-plane" class="form-range" type="range" min="0" max="{{ data.z_count - 1 }}" value="{{ data.z_count // 2 }}">
+    </div>
+    <div class="col-md-5">
+        <label class="form-label" for="contrast-low">Contrast: <span id="contrast-value"></span></label>
+        <div class="contrast-slider">
+            <input id="contrast-low" type="range" aria-label="Lower contrast limit">
+            <input id="contrast-high" type="range" aria-label="Upper contrast limit">
+        </div>
+    </div>
+    <div class="col-md-2">
+        <button type="button" id="zoom-in" class="btn btn-outline-secondary" aria-label="Zoom in">+</button>
+        <button type="button" id="zoom-out" class="btn btn-outline-secondary" aria-label="Zoom out">−</button>
+    </div>
+</div>
+<p class="small mb-2">Click a tile to toggle its export status. A green check means export the tile; a red cross means replace it with zeros in every exported channel. Scroll to zoom.</p>
+<div id="viewer-status" role="status" aria-live="polite" class="mb-2"></div>
+<div id="tile-viewer" aria-label="MesoSPIM Imaris tile selection viewer"></div>
+<script id="imaris-config" type="application/json">{{ {
+    'data': data,
+    'image_root': url_for('brightness_view', dataset_id=dataset.id) ~ '/tiles/' ~ acquisition,
+    'viewer_url': url_for('imaris_export_view', dataset_id=dataset.id),
+    'acquisition': acquisition,
+    'copy': copy,
+    'channel_levels': channel_levels
+}|tojson }}</script>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/openseadragon/4.1.1/openseadragon.min.js"></script>
+<script defer src="{{ url_for('static', filename='imaris_export.js') }}"></script>
+{% endblock %}

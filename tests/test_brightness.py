@@ -103,6 +103,21 @@ def test_tiles_with_different_z_counts_load_and_render(short_dataset):
         mosaic.render_patch(group, 0, 0, 0, 0, 5, 0, 500)
 
 
+def test_preview_accepts_z_plane_present_only_in_later_channel(dataset):
+    for number in range(4):
+        path = dataset / 'scan.ome.zarr' / f'Mag8_Tile{number}_Ch488_Sh0.ome.zarr'
+        zarr.open_array(str(path / '0'), mode='r+').resize((4, 16, 16))
+        zarr.open_array(str(path / '1'), mode='r+').resize((2, 8, 8))
+    group, manifest = mosaic.load_group(dataset, 0)
+    view = mosaic.brightness_data(group, manifest, None)
+    assert view['z_count'] == 5
+    black = Image.open(BytesIO(mosaic.render_patch(group, 0, 1, 0, 0, 4, 0, 500)))
+    visible = Image.open(BytesIO(mosaic.render_patch(
+        group, 0, 1, 0, 0, 4, 0, 500, channel_index=1)))
+    assert black.getextrema() == (0, 0)
+    assert visible.getpixel((0, 0)) > 0
+
+
 def test_rejects_tiles_with_different_yx_sizes(tmp_path):
     _build_dataset(tmp_path)
     tile = tmp_path / 'scan.ome.zarr' / 'Mag8_Tile3_Ch488_Sh0.ome.zarr'

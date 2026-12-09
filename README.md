@@ -69,8 +69,9 @@ The **shared SQLite database is the contract between the two projects**:
 | `/datasets/<id>/restart` | Restart processing. MesoSPIM: invokes the production monitor's uv-managed `mesospim_utils_zarrv3` command to queue SLURM jobs with `--final-file-type ims`. RSCM: writes a stitch-queue file under `RSCM_FOLDER_STITCHING/queueStitch`. |
 | `/datasets/<id>/move` | Move a dataset to `<HIVE_ROOT>`: generates an sbatch script (`rclone copy` → `rclone check` → source to trash, with complete/error markers) under `<FS_ROOT>/tmp/move_jobs`, submits it, sets `moving=1`. |
 | `/datasets/<id>/mosaic` | Align MesoSPIM OME-Zarr 0.4/0.5 tiles on a zoomable z-plane and save the positions in `mosaic.json` in the selected copy's root. |
-| `/datasets/<id>/virtual_stitched` | **View virtually stitched tiles**: prepares `mosaic.json` in the selected copy when missing (created from stage positions; a valid existing manifest is reused) and opens the mosaic in Neuroglancer in a new tab. |
-| `/datasets/<id>/export_imaris` | Submit an Imaris export for the selected copy to SLURM's `ai` partition (36 CPUs, 250 GB RAM). |
+| `/datasets/<id>/virtual_stitched` | **View virtually stitched tiles**: reuses a matching `mosaic.json` in the selected copy, creates one from stage positions only when no manifest exists, and opens the mosaic in Neuroglancer in a new tab. An existing manifest that does not match the selected copy is left unchanged and the action fails with an explanation. |
+| `/datasets/<id>/imaris_export` | Select Imaris export channels, source resolution level and tiles to replace with zeros for the selected copy. |
+| `/datasets/<id>/export_imaris` | Submit the selected Imaris export to SLURM's `ai` partition (36 CPUs, 250 GB RAM). |
 | `/datasets/<id>/restore_decon` | After the dataset move to Hive is complete, rename a trashed decon `.ome.zarr` acquisition back to its original FastStore `decon` directory without replacing an existing copy. |
 | `/login`, `/logout`, `/profile` | LDAP authentication (see below). |
 
@@ -217,11 +218,16 @@ that memory usage.
 ## Virtual stitched tiles in Neuroglancer
 
 On a MesoSPIM dataset's edit page, select **View virtually stitched tiles**
-(shown whenever OME-Zarr tiles are discovered in the selected copy). The route creates
-`mosaic.json` in that copy's root from the stage positions when it is missing
-(a valid existing manifest, including manual positions and per-channel colors,
-is reused, never silently replaced) and opens a new tab with the virtually
-stitched mosaic in Neuroglancer: a zoomed-out single-panel (XY) view showing
+(shown whenever OME-Zarr tiles are discovered in the selected copy). The route
+reuses a matching `mosaic.json` in that copy's root, including manual positions
+and per-channel colors. It creates one from the stage positions only when no
+manifest exists. If a manifest exists but does not match the selected copy or
+acquisition (for example because its tile paths point at a deleted `decon`
+collection), the route leaves it unchanged and reports an error instead of
+silently replacing it; the user must select the correct copy/acquisition,
+correct its tile paths, or remove/rename it to regenerate from stage positions.
+After preparation it opens a new tab with the virtually stitched mosaic in
+Neuroglancer: a zoomed-out single-panel (XY) view showing
 the whole dataset at a coarse pyramid level, one image layer per channel, an
 initial position on the middle z/y/x plane of the volume and per-channel
 display windows.
@@ -251,11 +257,23 @@ app at `/virtual-zarr` and mounts Flask at `/`; Uvicorn serves both on port 1414
 
 ## Export to Imaris
 
-On a MesoSPIM edit page with OME-Zarr tiles, **Export to Imaris** uses the same
-`mosaic.json` as the virtual-stitched viewer (creating it from stage positions
-if needed). It submits `virtual_mesospim.export_ims` using the Python interpreter
-in `IMARIS_EXPORT_PYTHON` for Zarr v2-only acquisitions, or
-`IMARIS_EXPORT_ZARR3_PYTHON` when any tile uses OME-Zarr 0.5/Zarr v3. A small
+On a MesoSPIM edit page with OME-Zarr tiles, **Export to Imaris** opens a
+settings page for the selected copy. All channels and source resolution level 0
+are selected initially. Choose channels, choose which source level Imaris will
+treat as full resolution (ImarisWriter builds the IMS pyramid from that level),
+and preview the tiles at different z-planes and channels. Clicking a tile
+toggles its green check to a red cross; crossed-out tile numbers are replaced
+with zeros in **all exported channels**, before blending. Source tiles and
+Neuroglancer's virtual mosaic are not changed. Selections are for this export
+only; reopening the page restores the defaults.
+
+The export uses the same `mosaic.json` as the virtual-stitched viewer. A
+stage-position manifest is created only when no manifest exists; an existing
+non-matching manifest is left unchanged and the export fails with an
+explanation (see above). It submits
+`virtual_mesospim.export_ims` using the Python interpreter
+in `IMARIS_EXPORT_PYTHON` for Zarr v2-only selected channels, or
+`IMARIS_EXPORT_ZARR3_PYTHON` when a selected tile uses OME-Zarr 0.5/Zarr v3. A small
 launcher preloads the native PyImarisWriter library before importing NumPy or
 Zarr, so the Zarr-3-capable interpreter can use the same writer. The job
 requests the `ai` partition, 36 CPUs and 250 GB RAM; its starting settings
@@ -263,8 +281,13 @@ are 4 reader threads, 16 writer threads, 16 prefetched output blocks, and a
 bounded 16 GiB (v2) or 32 GiB (v3/mixed) decoded source cache. The shared
 exporter uses partial reads for local v2 Blosc chunks under Zarr 2 and caches
 Z slabs within logical source chunks under Zarr 3, including sharded inputs.
-The completed file is written to `<selected-copy>/virtual_ims/<acquisition>.ims`;
-the exporter refuses to overwrite it. The SLURM script and export log are written
+The completed file is written to
+`<selected-copy>/virtual_ims/<acquisition>__<selected-channels>__L<level>.ims`
+(for example, `scan__Ch488-Ch561__L0.ims`); the exporter refuses to overwrite
+an existing file with the same name, even if different tiles were crossed out.
+Zero-valued regions generally compress more effectively than noise, although
+the exact savings depend on overlaps and compression blocks. The SLURM script
+and export log are written
 next to the IMS file in `<selected-copy>/virtual_ims/`. The page reports the job
 ID, output and log location.
 The existing `imaris_file_path` database field is not changed. Only one job per

@@ -191,6 +191,62 @@ def test_open_creates_manifest_and_redirects(app_client, dataset):
     assert [entry['name'] for entry in manifest['channels']] == ['Ch488', 'Ch561']
 
 
+def test_open_does_not_replace_mismatched_manifest(app_client, dataset):
+    app_module, client = app_client
+    group, _ = mosaic.load_group(dataset, 0)
+    path = mosaic.save_positions(dataset, group, group['stage_positions'])
+    data = json.loads(path.read_text())
+    data['channels'][0]['tiles'][0] = '../somewhere-else.ome.zarr'
+    path.write_text(json.dumps(data))
+    before = path.read_bytes()
+    _login(client)
+    response = client.post(
+        '/datasets/1/virtual_stitched',
+        data={'token': app_module.virtual_zarr_token_serializer().dumps(['CBI_Admin', 1])},
+        follow_redirects=True)
+    assert response.status_code == 200
+    assert 'left unchanged' in response.get_data(as_text=True)
+    assert path.read_bytes() == before
+
+
+def test_prepare_virtual_mosaic_rejects_mismatched_manifest(dataset):
+    import app as app_module
+
+    group, _ = mosaic.load_group(dataset, 0)
+    path = mosaic.save_positions(dataset, group, group['stage_positions'])
+    data = json.loads(path.read_text())
+    data['channels'][0]['tiles'][0] = '../somewhere-else.ome.zarr'
+    path.write_text(json.dumps(data))
+    before = path.read_bytes()
+    stub = SimpleNamespace(path_on_fast_store=str(dataset), path_on_hive=None, moved=False)
+    with pytest.raises(mosaic.MosaicError, match='left unchanged'):
+        app_module.prepare_virtual_mosaic(stub)
+    assert path.read_bytes() == before
+
+
+def test_imaris_export_does_not_overwrite_mismatched_manifest(
+        app_client, dataset, monkeypatch):
+    app_module, client = app_client
+    group, _ = mosaic.load_group(dataset, 0)
+    path = mosaic.save_positions(dataset, group, group['stage_positions'])
+    data = json.loads(path.read_text())
+    data['channels'][0]['tiles'][0] = '../somewhere-else.ome.zarr'
+    path.write_text(json.dumps(data))
+    before = path.read_bytes()
+
+    def fail(*args, **kwargs):
+        pytest.fail('A mismatched manifest must not submit an Imaris export')
+
+    monkeypatch.setattr(app_module.subprocess, 'run', fail)
+    _login(client)
+    token = app_module.imaris_export_token_serializer().dumps(['CBI_Admin', 1])
+    response = client.post('/datasets/1/export_imaris', data={'token': token},
+                           follow_redirects=True)
+    assert response.status_code == 200
+    assert 'left unchanged' in response.get_data(as_text=True)
+    assert path.read_bytes() == before
+
+
 def test_saved_flip_y_changes_virtual_pixels_without_moving_tiles(dataset):
     from virtual_mesospim import VirtualMosaic
     from virtual_mesospim.config import load_mosaic_configs
@@ -607,5 +663,234 @@ def test_imaris_export_scopes_job_to_selected_copy(tmp_path, monkeypatch):
     assert Path(calls[1][-1]).parent == decon / 'virtual_ims'
     script = Path(calls[1][-1]).read_text()
     assert str(decon / 'mosaic.json') in script
-    assert str(decon / 'virtual_ims' / 'scan.ims') in script
+    assert str(decon / 'virtual_ims' / 'scan__Ch488-Ch561__L0.ims') in script
+    assert '--level 0 --channel-indices 0,1' in script
+    assert "--zero-tile-indices ''" in script
     assert not (fast / 'mosaic.json').exists()
+
+
+def test_imaris_settings_page_defaults_and_submits_selected_export(
+        app_client, dataset, monkeypatch):
+    app_module, client = app_client
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return __import__('subprocess').CompletedProcess(
+            args, 0, '' if args[0] == 'squeue' else '12345\n', '')
+
+    monkeypatch.setattr(app_module.subprocess, 'run', run)
+    _login(client)
+    response = client.get('/datasets/1/imaris_export?copy=faststore_raw')
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert 'imaris_export.js' in html
+    assert 'value="0" selected' in html and 'value="1"' in html
+    assert html.count('name="channels"') == 2
+    assert html.count('name="channels" value=') == 2
+    assert 'name="zero_tiles"' in html
+    assert not (dataset / 'mosaic.json').exists()
+    config = json.loads(re.search(
+        r'<script id="imaris-config" type="application/json">(.*?)</script>',
+        html, re.S).group(1))
+    assert config['data']['channels'] == ['Ch488', 'Ch561']
+    assert config['data']['z_count'] == 5
+    assert config['copy'] == 'faststore_raw'
+    assert client.get('/datasets/1/brightness/tiles/0/1/0/0/0/0.png'
+                      '?z=2&lo=0&hi=500&copy=faststore_raw').status_code == 200
+
+    token = re.search(r'name="token" value="([^"]+)"', html).group(1)
+    assert app_module.imaris_export_token_serializer().loads(token) == [
+        'CBI_Admin', 1, 'faststore_raw', 0]
+    form = {'copy': 'faststore_raw', 'acquisition': '0', 'token': token,
+            'settings': '1', 'channels': ['1'], 'level': '1', 'zero_tiles': '[0, 2]'}
+    assert client.post('/datasets/1/export_imaris', data={**form, 'copy': 'hive_raw'}).status_code == 403
+    result = client.post('/datasets/1/export_imaris', data=form, follow_redirects=True)
+    assert 'SLURM job 12345' in result.get_data(as_text=True)
+    script = Path(calls[1][-1]).read_text()
+    assert str(dataset / 'virtual_ims' / 'scan__Ch561__L1.ims') in script
+    assert '--level 1 --channel-indices 1' in script
+    assert '--zero-tile-indices 0,2' in script
+    assert (dataset / 'mosaic.json').is_file()
+    assert not (dataset / 'imaris_export_settings.json').exists()
+    assert 'checked' in client.get('/datasets/1/imaris_export?copy=faststore_raw').get_data(as_text=True)
+
+
+def test_imaris_page_uses_matching_manifest_and_binds_acquisition(
+        app_client, dataset, monkeypatch):
+    app_module, client = app_client
+    shutil.copytree(dataset / 'scan.ome.zarr', dataset / 'second.ome.zarr')
+    group, _ = mosaic.load_group(dataset, 1)
+    manifest = mosaic.save_positions(dataset, group, group['stage_positions'])
+    original = manifest.read_bytes()
+    monkeypatch.setattr(app_module.subprocess, 'run',
+                        lambda *args, **kwargs: pytest.fail('Mismatched acquisition queued a job'))
+    _login(client)
+    response = client.get('/datasets/1/imaris_export?copy=faststore_raw')
+    html = response.get_data(as_text=True)
+    config = json.loads(re.search(
+        r'<script id="imaris-config" type="application/json">(.*?)</script>',
+        html, re.S).group(1))
+    assert config['acquisition'] == 1
+    token = re.search(r'name="token" value="([^"]+)"', html).group(1)
+    form = {'copy': 'faststore_raw', 'acquisition': '0', 'token': token,
+            'settings': '1', 'channels': ['0'], 'level': '0', 'zero_tiles': '[]'}
+    assert client.post('/datasets/1/export_imaris', data=form).status_code == 403
+
+    wrong = client.get('/datasets/1/imaris_export?copy=faststore_raw&acquisition=0')
+    assert 'does not match this acquisition' in wrong.get_data(as_text=True)
+    wrong_token = re.search(r'name="token" value="([^"]+)"', wrong.get_data(as_text=True)).group(1)
+    result = client.post('/datasets/1/export_imaris',
+                         data={**form, 'token': wrong_token}, follow_redirects=True)
+    assert 'left unchanged' in result.get_data(as_text=True)
+    assert manifest.read_bytes() == original
+
+
+@pytest.mark.parametrize('invalid', [
+    {'channels': []}, {'channels': ['0', '0']}, {'channels': ['2']},
+    {'level': '2'}, {'level': '-1'}, {'zero_tiles': '[4]'},
+    {'zero_tiles': '[true]'}, {'zero_tiles': '[1, 1]'},
+    {'zero_tiles': 'not-json'},
+])
+def test_imaris_rejects_invalid_settings_before_writing_manifest(
+        app_client, dataset, monkeypatch, invalid):
+    app_module, client = app_client
+    _login(client)
+    token = app_module.imaris_export_token_serializer().dumps(
+        ['CBI_Admin', 1, 'faststore_raw', 0])
+    form = {'copy': 'faststore_raw', 'acquisition': '0', 'token': token,
+            'settings': '1', 'channels': ['0'], 'level': '0', 'zero_tiles': '[]'}
+    form.update(invalid)
+    monkeypatch.setattr(app_module.subprocess, 'run',
+                        lambda *args, **kwargs: pytest.fail('Invalid settings queued a job'))
+    response = client.post('/datasets/1/export_imaris', data=form, follow_redirects=True)
+    assert ('Invalid Imaris export selections' in response.get_data(as_text=True)
+            or 'selected resolution level is unavailable' in response.get_data(as_text=True))
+    assert not (dataset / 'mosaic.json').exists()
+
+
+@pytest.mark.parametrize('fixture_name', ['dataset', 'v3_dataset'])
+def test_imaris_job_zeroes_all_selected_channels_at_selected_level(
+        fixture_name, request, tmp_path, monkeypatch):
+    if fixture_name == 'v3_dataset' and not _zarr_supports_v3():
+        pytest.skip('OME-Zarr 0.5 tiles need zarr-python 3')
+    dataset = request.getfixturevalue(fixture_name)
+    import imaris_export_job
+    from virtual_mesospim import export_ims
+
+    group, _ = mosaic.load_group(dataset, 0)
+    manifest = mosaic.save_positions(dataset, group, group['stage_positions'])
+    data = json.loads(manifest.read_text())
+    data['channels'][1]['positions_zyx'] = [
+        [position[0], position[1] - 2, position[2] + 3]
+        for position in data['positions_zyx']]
+    data['channels'][1]['positions_zyx'][-1][2] += 2
+    manifest.write_text(json.dumps(data))
+    original_manifest = manifest.read_bytes()
+    original = [zarr.open_array(str(channel['tiles'][0]['path'] / '1'), mode='r')[0, 0, 0]
+                for channel in group['channels']]
+    library = tmp_path / 'site' / 'PyImarisWriter' / 'libbpImarisWriter96.so'
+    library.parent.mkdir(parents=True)
+    library.touch()
+    monkeypatch.setenv('MESOSPIM_PYIW_SITE_PACKAGES', str(library.parent.parent))
+    monkeypatch.setattr(imaris_export_job.ctypes, 'CDLL', lambda path: None)
+    captures = []
+
+    def export(mosaics, output, **kwargs):
+        from virtual_mesospim.export_ims import _prepare_channels
+
+        captures.append((mosaics, output, kwargs))
+        assert len(mosaics) == 2 and kwargs['level'] == 1
+        prepared = _prepare_channels(mosaics, 1, 0, None, None, (1, 1, 1))
+        assert prepared[1] == (3, 15, 17)
+        assert mosaics[0].levels[1].origins_zyx[0] == (0, 1, 0)
+        assert mosaics[1].levels[1].origins_zyx[0] == (0, 0, 2)
+        for channel in mosaics:
+            reads = []
+
+            def read_patch(source, slices):
+                reads.append(source)
+                return source[slices]
+
+            block = channel.compose_chunk(1, (0, 0, 0), read_patch=read_patch)
+            zero_origin = channel.levels[1].origins_zyx[0]
+            assert block[zero_origin] == 0
+            last_origin = channel.levels[1].origins_zyx[-1]
+            assert block[0, last_origin[1] + 7, last_origin[2] + 7] == 400
+            assert all(source is not channel.levels[1].sources[0] for source in reads)
+            assert reads
+
+    monkeypatch.setattr(export_ims, 'export_mosaics_to_ims', export)
+    monkeypatch.setattr(sys, 'argv', ['imaris_export_job.py', str(manifest),
+                                    str(dataset / 'chosen.ims'), '--level', '1',
+                                    '--channel-indices', '0,1', '--zero-tile-indices', '0'])
+    imaris_export_job.main()
+    assert captures[0][1] == dataset / 'chosen.ims'
+    assert manifest.read_bytes() == original_manifest
+    assert [zarr.open_array(str(channel['tiles'][0]['path'] / '1'), mode='r')[0, 0, 0]
+            for channel in group['channels']] == original
+
+
+@pytest.mark.parametrize('fixture_name', ['dataset', 'v3_dataset'])
+@pytest.mark.parametrize('level', [0, 1])
+@pytest.mark.parametrize('unequal_extents', [False, True])
+def test_imaris_common_grid_preserves_channel_registration(
+        fixture_name, level, unequal_extents, request):
+    if fixture_name == 'v3_dataset' and not _zarr_supports_v3():
+        pytest.skip('OME-Zarr 0.5 tiles need zarr-python 3')
+    import imaris_export_job
+    from virtual_mesospim import VirtualMosaic
+    from virtual_mesospim.config import load_mosaic_configs
+    from virtual_mesospim.export_ims import _prepare_channels
+
+    dataset = request.getfixturevalue(fixture_name)
+    group, _ = mosaic.load_group(dataset, 0)
+    manifest = mosaic.save_positions(dataset, group, group['stage_positions'])
+    data = json.loads(manifest.read_text())
+    data['channels'][1]['positions_zyx'] = [
+        [position[0], position[1] - 2, position[2] + 3]
+        for position in data['positions_zyx']]
+    if unequal_extents:
+        data['channels'][1]['positions_zyx'][-1][1] += 1
+        data['channels'][1]['positions_zyx'][-1][2] += 2
+    manifest.write_text(json.dumps(data))
+    original_manifest = manifest.read_bytes()
+    mosaics = [VirtualMosaic(config) for config in load_mosaic_configs(manifest)]
+    before = [channel.levels[level] for channel in mosaics]
+    other_level = 1 - level
+    untouched = [channel.levels[other_level] for channel in mosaics]
+    assert before[0].min_raw_zyx != before[1].min_raw_zyx
+    if unequal_extents:
+        with pytest.raises(ValueError, match='matching dtype, spatial shape'):
+            _prepare_channels(mosaics, level, 0, None, None, (1, 1, 1))
+    else:
+        assert before[0].shape[-3:] == before[1].shape[-3:]
+
+    imaris_export_job.align_mosaic_levels(mosaics, level)
+    union_min = tuple(min(lev.min_raw_zyx[axis] for lev in before) for axis in range(3))
+    union_max = tuple(max(lev.min_raw_zyx[axis] + lev.shape[-3 + axis]
+                          for lev in before) for axis in range(3))
+    expected_shape = tuple(union_max[axis] - union_min[axis] for axis in range(3))
+    expected_dimensions = ((5, 30, 33) if unequal_extents else (5, 30, 31)
+                           ) if level == 0 else (
+        (3, 15, 17) if unequal_extents else (3, 15, 16))
+    assert expected_shape == expected_dimensions
+    assert _prepare_channels(mosaics, level, 0, None, None, (1, 1, 1))[1] == expected_shape
+
+    for channel, old, original_other in zip(mosaics, before, untouched):
+        new = channel.levels[level]
+        assert channel.levels[other_level] is original_other
+        assert new.min_raw_zyx == union_min
+        assert new.shape[-3:] == expected_shape
+        for old_origin, new_origin in zip(old.origins_zyx, new.origins_zyx):
+            assert tuple(old_origin[axis] + old.min_raw_zyx[axis] for axis in range(3)) == (
+                tuple(new_origin[axis] + new.min_raw_zyx[axis] for axis in range(3)))
+        block = channel.compose_chunk(level, (0, 0, 0))
+        first_origin = new.origins_zyx[0]
+        assert block[first_origin] == 100
+        last_origin = new.origins_zyx[-1]
+        last_shape = new.tile_shapes[-1][-3:]
+        assert block[0, last_origin[1] + last_shape[1] - 1,
+                     last_origin[2] + last_shape[2] - 1] == 400
+        assert block[0, 0, 0] == (100 if first_origin == (0, 0, 0) else 0)
+    assert manifest.read_bytes() == original_manifest

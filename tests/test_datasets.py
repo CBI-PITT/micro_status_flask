@@ -400,8 +400,9 @@ def test_imaris_export_submits_quoted_job_and_leaves_database_unchanged(
         dataset_id = ds.id
     monkeypatch.setattr(app_module.settings, 'FASTSTORE_ACQUISITION_FOLDER', str(tmp_path) + '/')
     monkeypatch.setattr(app_module, 'prepare_virtual_mosaic',
-                        lambda dataset: (root, {'name': 'scan.ome.zarr',
-                                                'channels': [{'tiles': tiles}]}))
+                        lambda dataset, copy=None, acquisition=None: (
+                            root, {'name': 'scan.ome.zarr',
+                                   'channels': [{'name': 'Ch488', 'tiles': tiles}]}))
     monkeypatch.setattr(app_module, 'list_acquisitions', lambda root: [root / 'scan.ome.zarr'])
     calls = []
     run_shell = subprocess.run
@@ -417,13 +418,13 @@ def test_imaris_export_submits_quoted_job_and_leaves_database_unchanged(
     login(client)
     edit_html = client.get(f'/datasets/{dataset_id}/edit').get_data(as_text=True)
     assert 'Export to Imaris' in edit_html
-    assert f'/datasets/{dataset_id}/export_imaris' in edit_html
+    assert f'/datasets/{dataset_id}/imaris_export' in edit_html
     token = app_module.imaris_export_token_serializer().dumps(['CBI_Admin', dataset_id])
     response = client.post(f'/datasets/{dataset_id}/export_imaris',
                            data={'token': token}, follow_redirects=True)
     assert response.status_code == 200
     assert 'SLURM job 12345' in response.get_data(as_text=True)
-    assert 'scan.ims' in response.get_data(as_text=True)
+    assert 'scan__Ch488__L0.ims' in response.get_data(as_text=True)
     assert calls[0][0][0] == 'squeue'
     sbatch_args = calls[1][0]
     assert {'--parsable', '--partition=ai', '--cpus-per-task=36', '--mem=250G',
@@ -446,12 +447,14 @@ def test_imaris_export_submits_quoted_job_and_leaves_database_unchanged(
     assert f'exec {shlex.quote(expected_python)} -u ' in script
     assert 'imaris_export_job.py' in script
     assert shlex.quote(str(root / 'mosaic.json')) in script
-    assert shlex.quote(str(root / 'virtual_ims' / 'scan.ims')) in script
+    assert shlex.quote(str(root / 'virtual_ims' / 'scan__Ch488__L0.ims')) in script
+    assert '--level 0 --channel-indices 0' in script
+    assert "--zero-tile-indices ''" in script
     assert '--reader-threads 4' in script
     assert '--writer-threads 16' in script
     assert '--max-prefetched-blocks 16' in script
     assert f'--source-cache-gib {cache_gib}' in script
-    assert not (root / 'virtual_ims' / 'scan.ims').exists()
+    assert not (root / 'virtual_ims' / 'scan__Ch488__L0.ims').exists()
     with app_module.app.app_context():
         assert get_dataset(dataset_id).imaris_file_path == 'existing.ims'
 
@@ -506,12 +509,13 @@ def test_imaris_export_does_not_duplicate_or_hide_submission_failure(
         commit()
         dataset_id = ds.id
     monkeypatch.setattr(app_module, 'prepare_virtual_mosaic',
-                        lambda dataset: (root, {'name': 'scan.ome.zarr',
-                                                'channels': [{'tiles': [{'path': root}]}]}))
+                        lambda dataset, copy=None, acquisition=None: (
+                            root, {'name': 'scan.ome.zarr',
+                                   'channels': [{'name': 'Ch488', 'tiles': [{'path': root}]}]}))
     if case == 'existing':
         output = root / 'virtual_ims'
         output.mkdir()
-        (output / 'scan.ims').write_bytes(b'existing')
+        (output / 'scan__Ch488__L0.ims').write_bytes(b'existing')
     calls = []
 
     def run(args, **kwargs):

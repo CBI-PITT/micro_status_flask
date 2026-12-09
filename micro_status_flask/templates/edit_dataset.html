@@ -42,11 +42,7 @@
                                     <input type="hidden" name="token" value="{{ copy.virtual_token }}">
                                     <button type="submit" class="btn btn-info">View virtually stitched tiles</button>
                                 </form>
-                                <form method="POST" action="{{ url_for('export_dataset_to_imaris', dataset_id=dataset.id) }}">
-                                    <input type="hidden" name="copy" value="{{ copy.key }}">
-                                    <input type="hidden" name="token" value="{{ copy.imaris_token }}">
-                                    <button type="submit" class="btn btn-success">Export to Imaris</button>
-                                </form>
+                                <a class="btn btn-success" href="{{ url_for('imaris_export_view', dataset_id=dataset.id, copy=copy.key) }}">Export to Imaris</a>
                             </div>
                         {% else %}
                             <p class="text-muted mb-0">{% if (dataset.modality or '').lower() == 'mesospim' %}No usable MesoSPIM OME-Zarr tiles found in this copy.{% else %}Copy-specific tile tools are available for MesoSPIM datasets.{% endif %}</p>

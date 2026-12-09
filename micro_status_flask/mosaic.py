@@ -563,7 +563,8 @@ def render_patch(group, tile_index, level_index, col, row, base_z, low, high,
     width, height = level['shape'][-1], level['shape'][-2]
     x, y = col * TILE_SIZE, row * TILE_SIZE
     reference = group['channels'][0]['tiles'][0]['levels'][0]
-    z_count = max(tile['levels'][0]['shape'][-3] for tile in group['channels'][0]['tiles'])
+    z_count = max(tile['levels'][0]['shape'][-3] for channel in group['channels']
+                  for tile in channel['tiles'])
     if not 0 <= base_z < z_count or x >= width or y >= height:
         raise MosaicError('Z-plane or image patch out of range.')
     if not all(math.isfinite(v) for v in (low, high)) or high <= low:
