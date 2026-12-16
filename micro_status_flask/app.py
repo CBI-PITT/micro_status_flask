@@ -20,6 +20,8 @@ from itsdangerous import BadSignature, URLSafeTimedSerializer
 import settings
 from auth import setup_auth
 from dataset_copies import list_trashed_decon, restore_decon
+from decon_rerun import (decon_rerun_roots, decon_source_copy, move_invalid_decon_aside,
+                         raw_copy_available, rerun_decon_command, rollback_decon_backup)
 from forms import DatasetForm, EditDatasetForm, RSCMEditDatasetForm
 from mosaic import (MosaicError, brightness_data, dataset_copy_roots, dataset_directory,
                     list_acquisitions, load_gains, load_group, render_patch,
@@ -42,6 +44,7 @@ VIRTUAL_ZARR_TOKEN_SALT = 'virtual-zarr-viewer'
 VIRTUAL_ZARR_TOKEN_MAX_AGE = 24 * 60 * 60
 IMARIS_EXPORT_TOKEN_SALT = 'imaris-export'
 RESTORE_DECON_TOKEN_SALT = 'restore-decon'
+RERUN_DECON_TOKEN_SALT = 'rerun-decon'
 
 
 def mosaic_token_serializer():
@@ -62,6 +65,10 @@ def imaris_export_token_serializer():
 
 def restore_decon_token_serializer():
     return URLSafeTimedSerializer(app.secret_key, salt=RESTORE_DECON_TOKEN_SALT)
+
+
+def rerun_decon_token_serializer():
+    return URLSafeTimedSerializer(app.secret_key, salt=RERUN_DECON_TOKEN_SALT)
 
 
 def copy_token_data(dataset_id, copy, acquisition=None):
@@ -263,17 +270,21 @@ def edit_dataset(dataset_id):
               'faststore_decon': 'FastStore - decon', 'hive_decon': 'Hive - decon'}
     copies = []
     roots = dataset_copy_roots(dataset)
+    is_mesospim = (dataset.modality or '').lower() == 'mesospim'
     for key in ('hive_raw', 'faststore_raw', 'hive_decon', 'faststore_decon'):
         if key not in roots:
             continue
         path = roots[key]
-        if not path.is_dir():
+        copy_is_decon = key.endswith('_decon')
+        raw_key = decon_source_copy(key)
+        raw_available = bool(copy_is_decon and raw_copy_available(roots.get(raw_key)))
+        if not path.is_dir() and not (copy_is_decon and is_mesospim and raw_available):
             continue
         try:
-            root = dataset_directory(dataset, key)
-            has_tiles = ((dataset.modality or '').lower() == 'mesospim'
+            root = dataset_directory(dataset, key) if path.is_dir() else path
+            has_tiles = (is_mesospim and path.is_dir()
                          and bool(list_acquisitions(root)))
-            if (key.endswith('_raw') and (dataset.modality or '').lower() == 'mesospim'
+            if (not copy_is_decon and is_mesospim
                     and not has_tiles and not any(
                         child.is_dir() and child.name.endswith('.ome.zarr')
                         for child in root.iterdir())):
@@ -284,6 +295,14 @@ def edit_dataset(dataset_id):
             continue
         copies.append({'key': key, 'label': labels[key], 'path': root,
                        'has_tiles': has_tiles,
+                       'is_decon': copy_is_decon,
+                       'decon_missing': copy_is_decon and not path.is_dir(),
+                       'can_rerun_decon': (is_mesospim and copy_is_decon
+                                           and raw_available),
+                       'raw_available': raw_available,
+                       'raw_key': raw_key,
+                       'rerun_token': (rerun_decon_token_serializer().dumps(
+                           copy_token_data(dataset_id, key)) if copy_is_decon else None),
                        'virtual_token': virtual_zarr_token_serializer().dumps(
                            copy_token_data(dataset_id, key))})
     requested = request.args.get('copy')
@@ -303,6 +322,51 @@ def edit_dataset(dataset_id):
         [current_user.get_id(), dataset_id, name])} for name in trashed_names]
     return render_template('edit_dataset.html', form=form, dataset=dataset,
                            copies=copies, selected_copy=selected_copy, trashed=trashed)
+
+
+@app.route('/datasets/<int:dataset_id>/rerun_decon', methods=['POST'])
+@login_required
+def rerun_dataset_decon(dataset_id):
+    dataset = mosaic_dataset(dataset_id)
+    copy = request.form.get('copy', '')
+    try:
+        token_data = rerun_decon_token_serializer().loads(
+            request.form.get('token', ''), max_age=VIRTUAL_ZARR_TOKEN_MAX_AGE)
+    except BadSignature:
+        abort(403, description='Decon authorization expired or invalid. Reload the edit page.')
+    if token_data != copy_token_data(dataset_id, copy):
+        abort(403, description='Decon authorization does not match this dataset copy.')
+
+    try:
+        raw_root, decon_root = decon_rerun_roots(dataset, copy)
+        if decon_root.is_dir() and list_acquisitions(decon_root):
+            flash('A usable decon copy already exists; rerun was not started.', 'warning')
+            return redirect(edit_copy_url(dataset_id, copy))
+        backup = move_invalid_decon_aside(decon_root)
+    except (MosaicError, OSError) as exc:
+        flash(f'Could not prepare decon rerun: {exc}', 'danger')
+        return redirect(edit_copy_url(dataset_id, copy))
+
+    try:
+        result = subprocess.run(rerun_decon_command(raw_root),
+                                capture_output=True, text=True, check=True)
+        detail = (result.stdout or '').strip().splitlines()
+        suffix = f' {detail[-1]}' if detail else ''
+        flash(f'Decon rerun submitted for dataset {dataset.id}.{suffix}', 'success')
+    except subprocess.CalledProcessError as exc:
+        try:
+            rollback_decon_backup(backup)
+        except OSError as rollback_exc:
+            flash(f'Could not restore backed-up decon copy: {rollback_exc}', 'warning')
+        detail = (exc.stderr or exc.stdout or str(exc)).strip()
+        flash(f'Failed to rerun decon: {detail}', 'danger')
+    except OSError as exc:
+        try:
+            rollback_decon_backup(backup)
+        except OSError as rollback_exc:
+            flash(f'Could not restore backed-up decon copy: {rollback_exc}', 'warning')
+        flash(f'Failed to rerun decon: {exc}', 'danger')
+    return redirect(edit_copy_url(dataset_id, copy))
 
 
 @app.route('/datasets/<int:dataset_id>/restore_decon', methods=['POST'])

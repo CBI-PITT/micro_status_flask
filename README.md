@@ -73,6 +73,7 @@ The **shared SQLite database is the contract between the two projects**:
 | `/datasets/<id>/imaris_export` | Select Imaris export channels, source resolution level and tiles to replace with zeros for the selected copy. |
 | `/datasets/<id>/export_imaris` | Submit the selected Imaris export to SLURM's `ai` partition (36 CPUs, 250 GB RAM). |
 | `/datasets/<id>/restore_decon` | After the dataset move to Hive is complete, rename a trashed decon `.ome.zarr` acquisition back to its original FastStore `decon` directory without replacing an existing copy. |
+| `/datasets/<id>/rerun_decon` | Move invalid/missing decon contents aside and queue only the MesoSPIM deconvolution stage from the corresponding raw copy. |
 | `/login`, `/logout`, `/profile` | LDAP authentication (see below). |
 
 ## Authentication
@@ -160,6 +161,24 @@ path is passed as one subprocess argument, including when it contains spaces.
 The button reports an error if the command fails to queue its jobs. With the
 updated mesospim_utils pipeline, `ims` registers the tiles and exports them
 directly to Imaris without a BigStitcher fusion stage.
+
+## Rerun deconvolution only
+
+On a MesoSPIM dataset's edit page, the **FastStore - decon** and **Hive - decon**
+copy panels are shown when the corresponding raw copy exists, even if the decon
+copy is missing. When that decon copy is missing or has no usable OME-Zarr
+tiles, the panel offers **Rerun decon** (disabled with an explanation when the
+corresponding raw copy is unavailable).
+
+Rerun decon submits only the deconvolution stage of `automated-method-slurm`
+through the configured `MESOSPIM_PROCESSING_UV`, `MESOSPIM_PROCESSING_PROJECT`,
+and `MESOSPIM_PROCESSING_SCRIPT` settings. It reuses the existing
+`mesospim_utils` metadata/objective/refractive-index setup, XML prerequisite,
+and `decon_dir` SLURM submission, then stops without queueing BaSiCPy, gain
+correction, BigStitcher alignment/fusion, or Imaris export. Any existing
+invalid/partial decon contents are renamed into a timestamped
+`_rerun_backup_*` directory inside the decon folder before submission; if
+submission fails, they are moved back.
 
 ## MesoSPIM OME-Zarr tile alignment
 

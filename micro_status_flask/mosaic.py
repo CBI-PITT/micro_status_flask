@@ -98,7 +98,8 @@ def list_acquisitions(root):
             continue
         if child.name.endswith('.ome.zarr'):
             candidates.append(child)
-        elif child.name not in ('decon', 'bigstitcher', 'logs_mesospim_utils'):
+        elif (child.name not in ('decon', 'bigstitcher', 'logs_mesospim_utils')
+              and not child.name.startswith('_rerun_backup_')):
             candidates.extend(path for path in child.iterdir()
                               if path.is_dir() and path.name.endswith('.ome.zarr'))
     return sorted((path for path in candidates if _tile_paths(path)),
