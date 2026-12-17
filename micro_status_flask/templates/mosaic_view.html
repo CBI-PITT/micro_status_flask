@@ -32,11 +32,15 @@
 <div class="row g-3 mb-3">
     <div class="col-md-6">
         <label for="channel" class="form-label">Channel</label>
-        <select id="channel" class="form-select">
-            {% for name in data.channels %}
-            <option value="{{ loop.index0 }}">{{ name }}</option>
-            {% endfor %}
-        </select>
+        <div class="input-group">
+            <select id="channel" class="form-select">
+                {% for name in data.channels %}
+                <option value="{{ loop.index0 }}">{{ name }}</option>
+                {% endfor %}
+            </select>
+            <button id="copy-channel-positions" type="button" class="btn btn-outline-secondary"
+                    {% if data.channels|length < 2 %}disabled{% endif %}>Copy positions to other channels</button>
+        </div>
     </div>
     <div class="col-md-6">
         <label for="plane" class="form-label">Plane</label>

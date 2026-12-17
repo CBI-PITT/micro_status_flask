@@ -353,6 +353,7 @@
     });
     const saveButton = document.getElementById('save-positions');
     const loadButton = document.getElementById('load-bigstitcher');
+    const copyButton = document.getElementById('copy-channel-positions');
     const previewButton = document.getElementById('preview-bigstitcher');
     const xmlChoice = document.getElementById('bigstitcher-choice');
     const xmlSelector = document.getElementById('bigstitcher-xml');
@@ -365,7 +366,9 @@
         }
     }
     async function savePositions() {
-        for (const button of [saveButton, loadButton, flipXButton, flipYButton]) button.disabled = true;
+        for (const button of [saveButton, loadButton, copyButton, flipXButton, flipYButton]) {
+            button.disabled = true;
+        }
         message('Saving positions…');
         function payload() {
             return JSON.stringify({ positions_zyx: positionsByChannel[0],
@@ -395,7 +398,10 @@
         } catch (error) {
             message(error.message, true);
         } finally {
-            for (const button of [saveButton, loadButton, flipXButton, flipYButton]) button.disabled = false;
+            for (const button of [saveButton, loadButton, flipXButton, flipYButton]) {
+                button.disabled = false;
+            }
+            copyButton.disabled = data.channels.length < 2;
         }
     }
     saveButton.addEventListener('click', savePositions);
@@ -413,6 +419,7 @@
         if (dirty && !window.confirm('Replace unsaved positions in every channel?')) return;
         loadButton.disabled = true;
         previewButton.disabled = true;
+        copyButton.disabled = true;
         message('Loading BigStitcher registration…');
         try {
             const result = await jsonResponse(config.preview_url, {
@@ -432,6 +439,7 @@
         } finally {
             loadButton.disabled = false;
             previewButton.disabled = false;
+            copyButton.disabled = data.channels.length < 2;
         }
     }
     loadButton.addEventListener('click', async () => {
@@ -470,6 +478,28 @@
         channelIndex = Number(event.target.value);
         updateSection();
         drawImages();
+    });
+    copyButton.addEventListener('click', () => {
+        const source = positionsByChannel[channelIndex];
+        const differs = positionsByChannel.some((channel, index) =>
+            index !== channelIndex && channel.some((position, tile) =>
+                position.some((value, axis) => value !== source[tile][axis])));
+        if (!differs) {
+            message(`All channels already have ${data.channels[channelIndex]}'s tile positions.`);
+            return;
+        }
+        if (!window.confirm(`Copy all XYZ tile positions from ${data.channels[channelIndex]} ` +
+                'to the other channels? Their current positions, including unsaved edits, will be replaced.')) {
+            return;
+        }
+        positionsByChannel.forEach((channel, index) => {
+            if (index !== channelIndex) {
+                positionsByChannel[index] = source.map(position => position.slice());
+            }
+        });
+        dirty = true;
+        notice = `Copied positions from ${data.channels[channelIndex]} to other channels (unsaved).`;
+        message(notice);
     });
     document.getElementById('plane').addEventListener('change', event => {
         plane = event.target.value;

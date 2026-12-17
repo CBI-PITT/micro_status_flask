@@ -204,7 +204,9 @@ Select a **Channel** to align each channel independently. **Plane** defaults to
 XY; YZ displays a shared global X section, and XZ a shared global Y section.
 Only tiles crossing the selected section are displayed. Orthogonal views scale
 Z by its physical voxel spacing relative to Y or X. The section slider follows
-the selected plane (Z, X, or Y).
+the selected plane (Z, X, or Y). **Copy positions to other channels** replaces
+the other channels' XYZ positions with those of the selected channel in the
+preview; click **Save positions** to write them to `mosaic.json`.
 
 The viewer starts at the middle z-plane with low-resolution images. Scroll to
 zoom into the tiles in view and use the z and common contrast sliders. The
