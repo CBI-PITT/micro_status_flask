@@ -789,11 +789,12 @@ exec {shlex.quote(export_python)} -u {shlex.quote(launcher)} \\
 @login_required
 def restart_processing(dataset_id):
     dataset = Dataset.query.get_or_404(dataset_id)
+    try:
+        dataset_path = str(dataset_directory(dataset))
+    except MosaicError as exc:
+        flash(f"Cannot restart processing: {exc}", "danger")
+        return redirect(url_for('edit_dataset', dataset_id=dataset.id))
     if dataset.modality == "mesospim":
-        dataset_path = dataset.path_on_fast_store
-        if not dataset_path or not os.path.isabs(dataset_path):
-            flash(f"Cannot restart processing: dataset {dataset.id} has no absolute FastStore path.", "danger")
-            return redirect(url_for('edit_dataset', dataset_id=dataset.id))
         cmd = [
             settings.MESOSPIM_PROCESSING_UV, 'run', '--project',
             settings.MESOSPIM_PROCESSING_PROJECT, 'python', '-u',
@@ -802,8 +803,10 @@ def restart_processing(dataset_id):
             dataset_path, '--final-file-type', 'ims',
         ]
         try:
-            subprocess.run(cmd, capture_output=True, text=True, check=True)
-            flash(f"Processing restart submitted for dataset {dataset.id}.", "success")
+            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            detail = (result.stdout or '').strip().splitlines()
+            suffix = f" {detail[-1]}" if detail else ''
+            flash(f"Processing restart submitted for dataset {dataset.id}.{suffix}", "success")
         except subprocess.CalledProcessError as exc:
             detail = (exc.stderr or exc.stdout or str(exc)).strip()
             flash(f"Failed to restart processing: {detail}", "danger")
@@ -813,9 +816,12 @@ def restart_processing(dataset_id):
         rscm_txt_file_name = f"{str(dataset.id).zfill(5)}_{dataset.pi_obj.name}_{dataset.cl_obj.name}_{dataset.name}.txt"
         txt_file_path = os.path.join(settings.RSCM_FOLDER_STITCHING, 'queueStitch', rscm_txt_file_name)
         # txt_file_path = os.path.join(settings.RSCM_FOLDER_STITCHING, 'tempQueue', rscm_txt_file_name)
-        contents = f'rootDir="{dataset.path_on_fast_store}"\nkeepComposites=True\nmoveToHive=False'
-        with open(txt_file_path, "w") as f:
-            f.write(contents)
+        contents = f'rootDir="{dataset_path}"\nkeepComposites=True\nmoveToHive=False'
+        try:
+            with open(txt_file_path, "w") as f:
+                f.write(contents)
+        except OSError as exc:
+            flash(f"Failed to restart processing: {exc}", "danger")
 
     return redirect(url_for('edit_dataset', dataset_id=dataset.id))
 

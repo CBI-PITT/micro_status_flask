@@ -157,7 +157,12 @@ uv run --project <mesospim_utils_zarrv3 project> python -u <project>/mesospim_ut
 Configure the uv executable, project root, and script path through
 `MESOSPIM_PROCESSING_UV`, `MESOSPIM_PROCESSING_PROJECT`, and
 `MESOSPIM_PROCESSING_SCRIPT` in `micro_status_flask/settings.py`. The dataset
-path is passed as one subprocess argument, including when it contains spaces.
+path is resolved to whichever accessible copy exists: FastStore or Hive,
+including the inferred Hive path for moved datasets whose record lacks
+`path_on_hive`. If neither location is accessible, the button reports an error
+without running `uv`. The resolved dataset path is passed as one subprocess
+argument, including when it contains spaces. The RSCM queue file also uses the
+resolved accessible path.
 The button reports an error if the command fails to queue its jobs. With the
 updated mesospim_utils pipeline, `ims` registers the tiles and exports them
 directly to Imaris without a BigStitcher fusion stage.

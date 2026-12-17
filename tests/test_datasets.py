@@ -318,39 +318,107 @@ def test_create_redirects_to_modality_page(app_client):
     assert response.headers['Location'].endswith('/rscm')
 
 
-def test_restart_mesospim_uses_production_uv_command(app_client, monkeypatch):
+def _configure_storage_roots(app_module, monkeypatch, tmp_path):
+    fast_base = tmp_path / 'fast'
+    hive_base = tmp_path / 'hive'
+    fast_base.mkdir(exist_ok=True)
+    hive_base.mkdir(exist_ok=True)
+    monkeypatch.setattr(app_module.settings, 'FASTSTORE_ACQUISITION_FOLDER',
+                        str(fast_base) + '/')
+    monkeypatch.setattr(app_module.settings, 'HIVE_ACQUISITION_FOLDER',
+                        str(hive_base) + '/')
+    return fast_base, hive_base
+
+
+def test_restart_mesospim_uses_production_uv_command(app_client, monkeypatch, tmp_path):
     app_module, client = app_client
-    dataset_path = "/CBI_FastStore/Acquire/MesoSPIM/data with 'quotes'"
+    fast_base, _ = _configure_storage_roots(app_module, monkeypatch, tmp_path)
+    dataset_dir = fast_base / "MesoSPIM" / "data with 'quotes'"
+    dataset_dir.mkdir(parents=True)
     with app_module.app.app_context():
-        dataset = add_dataset(path_on_fast_store=dataset_path)
+        dataset = add_dataset(path_on_fast_store=str(dataset_dir))
         commit()
         dataset_id = dataset.id
     calls = []
 
     def submit(args, **kwargs):
         calls.append((args, kwargs))
-        return subprocess.CompletedProcess(args, 0, 'jobs queued', '')
+        return subprocess.CompletedProcess(args, 0, 'jobs queued\n', '')
 
     monkeypatch.setattr(app_module.subprocess, 'run', submit)
     login(client)
     response = client.post(f'/datasets/{dataset_id}/restart', follow_redirects=True)
-    assert 'Processing restart submitted' in response.get_data(as_text=True)
+    text = response.get_data(as_text=True)
+    assert 'Processing restart submitted' in text
+    assert 'jobs queued' in text
     assert calls == [([
         '/h20/home/lab/miniconda3/bin/uv',
         'run', '--project', '/h20/home/lab/src/mesospim_utils_zarrv3/mesospim_utils',
         'python', '-u',
         '/h20/home/lab/src/mesospim_utils_zarrv3/mesospim_utils/mesospim_utils/automated.py',
-        'automated-method-slurm', dataset_path, '--final-file-type', 'ims',
+        'automated-method-slurm', str(dataset_dir.resolve()), '--final-file-type', 'ims',
     ], {'capture_output': True, 'text': True, 'check': True})]
+
+
+def test_restart_mesospim_uses_hive_path_after_move(app_client, monkeypatch, tmp_path):
+    app_module, client = app_client
+    fast_base, hive_base = _configure_storage_roots(app_module, monkeypatch, tmp_path)
+    fast_dir = fast_base / 'MesoSPIM' / 'moved-ds'
+    hive_dir = hive_base / 'MesoSPIM' / 'moved-ds_2'
+    hive_dir.mkdir(parents=True)
+    with app_module.app.app_context():
+        dataset = add_dataset(path_on_fast_store=str(fast_dir),
+                              path_on_hive=str(hive_dir),
+                              moved=1, moving=0)
+        commit()
+        dataset_id = dataset.id
+    calls = []
+
+    def submit(args, **kwargs):
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(args, 0, 'decon queued\n', '')
+
+    monkeypatch.setattr(app_module.subprocess, 'run', submit)
+    login(client)
+    response = client.post(f'/datasets/{dataset_id}/restart', follow_redirects=True)
+    assert 'Processing restart submitted' in response.get_data(as_text=True)
+    assert calls[0][0][7] == 'automated-method-slurm'
+    assert calls[0][0][8] == str(hive_dir.resolve())
+
+
+def test_restart_mesospim_infers_hive_path_when_record_has_none(app_client, monkeypatch, tmp_path):
+    app_module, client = app_client
+    fast_base, hive_base = _configure_storage_roots(app_module, monkeypatch, tmp_path)
+    fast_dir = fast_base / 'MesoSPIM' / 'legacy-ds'
+    hive_dir = hive_base / 'MesoSPIM' / 'legacy-ds'
+    hive_dir.mkdir(parents=True)
+    with app_module.app.app_context():
+        dataset = add_dataset(path_on_fast_store=str(fast_dir),
+                              path_on_hive=None,
+                              moved=1, moving=0)
+        commit()
+        dataset_id = dataset.id
+    calls = []
+    monkeypatch.setattr(
+        app_module.subprocess, 'run',
+        lambda args, **kwargs: calls.append((args, kwargs)) or
+        subprocess.CompletedProcess(args, 0, '', ''))
+    login(client)
+    client.post(f'/datasets/{dataset_id}/restart')
+    assert calls[0][0][8] == str(hive_dir.resolve())
 
 
 @pytest.mark.parametrize('failure,detail', [
     ('exit', 'SLURM unavailable'), ('missing_uv', 'uv not found'),
 ])
-def test_restart_mesospim_reports_submission_failure(app_client, monkeypatch, failure, detail):
+def test_restart_mesospim_reports_submission_failure(
+        app_client, monkeypatch, tmp_path, failure, detail):
     app_module, client = app_client
+    fast_base, _ = _configure_storage_roots(app_module, monkeypatch, tmp_path)
+    dataset_dir = fast_base / 'MesoSPIM' / 'ds'
+    dataset_dir.mkdir(parents=True)
     with app_module.app.app_context():
-        dataset = add_dataset()
+        dataset = add_dataset(path_on_fast_store=str(dataset_dir))
         commit()
         dataset_id = dataset.id
 
@@ -367,8 +435,9 @@ def test_restart_mesospim_reports_submission_failure(app_client, monkeypatch, fa
     assert 'Processing restart submitted' not in text
 
 
-def test_restart_mesospim_rejects_missing_dataset_path(app_client, monkeypatch):
+def test_restart_mesospim_rejects_missing_dataset_path(app_client, monkeypatch, tmp_path):
     app_module, client = app_client
+    _configure_storage_roots(app_module, monkeypatch, tmp_path)
     with app_module.app.app_context():
         dataset = add_dataset(path_on_fast_store=None)
         commit()
@@ -377,7 +446,32 @@ def test_restart_mesospim_rejects_missing_dataset_path(app_client, monkeypatch):
                         lambda *args, **kwargs: pytest.fail('No command should run'))
     login(client)
     response = client.post(f'/datasets/{dataset_id}/restart', follow_redirects=True)
-    assert 'has no absolute FastStore path' in response.get_data(as_text=True)
+    assert 'Neither the FastStore nor the Hive dataset folder is accessible' in response.get_data(as_text=True)
+
+
+def test_restart_rscm_uses_resolved_hive_path(app_client, monkeypatch, tmp_path):
+    app_module, client = app_client
+    fast_base, hive_base = _configure_storage_roots(app_module, monkeypatch, tmp_path)
+    fast_dir = fast_base / 'RSCM' / 'rscm-ds'
+    hive_dir = hive_base / 'RSCM' / 'rscm-ds'
+    hive_dir.mkdir(parents=True)
+    stitch_base = tmp_path / 'stitch'
+    (stitch_base / 'queueStitch').mkdir(parents=True)
+    monkeypatch.setattr(app_module.settings, 'RSCM_FOLDER_STITCHING', str(stitch_base))
+    with app_module.app.app_context():
+        pi = add_pi('Alpha')
+        cl = add_cl_number('CL1')
+        dataset = add_dataset(name='rscm-ds', modality='rscm', pi=pi.id,
+                              cl_number=cl.id, path_on_fast_store=str(fast_dir),
+                              path_on_hive=str(hive_dir), moved=1, moving=0)
+        commit()
+        dataset_id = dataset.id
+    login(client)
+    response = client.post(f'/datasets/{dataset_id}/restart', follow_redirects=True)
+    assert response.status_code == 200
+    queue_file = stitch_base / 'queueStitch' / '00001_Alpha_CL1_rscm-ds.txt'
+    assert queue_file.read_text() == (
+        f'rootDir="{hive_dir.resolve()}"\nkeepComposites=True\nmoveToHive=False')
 
 
 @pytest.mark.parametrize('formats', [(2, 2), (3, 3), (2, 3)])
