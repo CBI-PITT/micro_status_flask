@@ -653,6 +653,7 @@ def save_positions(root, group, positions, flip_x=None, flip_y=None):
             temp = output.name
             json.dump(data, output, indent=2, allow_nan=False)
             output.write('\n')
+        os.chmod(temp, 0o660)
         os.replace(temp, root / 'mosaic.json')
     finally:
         if temp and os.path.exists(temp):
