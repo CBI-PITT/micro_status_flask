@@ -200,7 +200,11 @@ more than one is present.
 If every tile reports the same XY stage translation, a matching `mosaic.json`
 in the selected copy's root supplies the grid and positions instead. Without
 one, the viewer cannot infer a tile grid.
-The first channel is shown; the resulting geometry applies to all channels.
+Select a **Channel** to align each channel independently. **Plane** defaults to
+XY; YZ displays a shared global X section, and XZ a shared global Y section.
+Only tiles crossing the selected section are displayed. Orthogonal views scale
+Z by its physical voxel spacing relative to Y or X. The section slider follows
+the selected plane (Z, X, or Y).
 
 The viewer starts at the middle z-plane with low-resolution images. Scroll to
 zoom into the tiles in view and use the z and common contrast sliders. The
@@ -212,21 +216,28 @@ projection through the z-stack. Select **Pan** to drag the image or **Move tiles
 to drag a tile into coarse alignment; in Move mode, dragging the background
 still pans. In overlapping areas, the
 topmost tile is selected. Use each tile's arrow buttons to move it one
-highest-resolution pixel at a time (Shift+arrow button moves ten). Click
+source voxel at a time (Shift+arrow button moves ten). In XY, movement changes
+X/Y; in YZ, Y/Z; and in XZ, X/Z. Changes in one view appear in the others.
+**Load BigStitcher positions** discovers registered XMLs for the selected
+acquisition, allows a choice if several are found, and previews the registered
+positions in every channel. It does not write the manifest. The reported
+ignored affine displacement and rounding indicate what integer tile placement
+cannot reproduce. Tune each channel in any plane, then click
 **Save positions** to create or update
 `mosaic.json` in the selected copy's root. Existing positions for the selected
 acquisition are loaded when reopening it. Each copy has a single `mosaic.json`,
 so saving another acquisition within the same copy replaces that manifest.
-Its `tiles` or `channels`,
-`rows`, `cols` and `positions_zyx` keys are compatible with
+Its `tiles` or `channels`, `rows`, `cols` and `positions_zyx` keys are compatible with
 `mesospim_virtual_zarr`'s manifest loader; tile paths are relative to the
-manifest. The viewer reads source tiles without modifying them.
+manifest. For multiple channels, top-level `positions_zyx` holds the first
+channel's positions and subsequent channel entries hold their own
+`positions_zyx`. The viewer reads source tiles without modifying them.
 
 **Flip X** and **Flip Y** mirror the pixels *inside every tile* horizontally or
 vertically (including all channels), just as `validate_tiles.py` does with
 `--stage-direction-x -1` or `--stage-direction-y -1`. Each button toggles its
-setting, saves the current positions and flip settings immediately to
-`mosaic.json`, and redraws the alignment preview. The lighting preview, virtual
+setting in the preview; **Save positions** writes the current positions and
+flips to `mosaic.json`. The lighting preview, virtual
 stitched viewer and Imaris export use the same settings; the original tiles are
 not changed. The manifest stores these settings as `flip_x` and `flip_y`
 booleans (both default to `false` for older manifests). `row_direction` and

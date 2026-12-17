@@ -3,14 +3,18 @@
 
     const config = JSON.parse(document.getElementById('mosaic-config').textContent);
     const data = config.data;
-    const positions = data.positions_zyx.map(position => position.slice());
+    const positionsByChannel = data.positions_by_channel.map(channel =>
+        channel.map(position => position.slice()));
+    let channelIndex = 0;
+    let plane = 'xy';
     let flipX = data.flip_x;
     let flipY = data.flip_y;
-    const baseWidth = data.tiles[0].levels.at(-1).width;
+    const baseWidth = data.tiles_by_channel[0][0].levels.at(-1).width;
     const status = document.getElementById('viewer-status');
     const zInput = document.getElementById('z-plane');
     const lowInput = document.getElementById('contrast-low');
     const highInput = document.getElementById('contrast-high');
+    const sectionValues = { xy: Number(zInput.value), yz: null, xz: null };
     const overlapButtons = [
         [document.getElementById('overlap-maximum'), 'maximum'],
         [document.getElementById('overlap-blend'), 'blend']
@@ -44,6 +48,61 @@
     let moveMode = false;
     let overlapMode = 'maximum';
     let drag = null;
+    let notice = '';
+
+    function positions() { return positionsByChannel[channelIndex]; }
+
+    function axes() {
+        return plane === 'xy' ? { horizontal: 2, vertical: 1, factor: 1, fixed: 0 }
+            : plane === 'yz' ? { horizontal: 1, vertical: 0,
+                factor: data.z_aspect_y, fixed: 2 }
+            : { horizontal: 2, vertical: 0, factor: data.z_aspect_x, fixed: 1 };
+    }
+
+    function levelsFor(i) {
+        return data.tiles_by_channel[channelIndex][i].levels.map(level => plane === 'xy'
+            ? { width: level.width, height: level.height }
+            : plane === 'yz' ? { width: level.height, height: level.yz_height }
+                : { width: level.width, height: level.xz_height });
+    }
+
+    function sectionBounds() {
+        const axis = axes().fixed;
+        let minimum = Infinity;
+        let maximum = -Infinity;
+        positions().forEach((position, i) => {
+            const base = data.tiles_by_channel[channelIndex][i].levels.at(-1);
+            const length = axis === 0 ? base.depth : axis === 1 ? base.height : base.width;
+            minimum = Math.min(minimum, position[axis]);
+            maximum = Math.max(maximum, position[axis] + length - 1);
+        });
+        return [minimum, maximum];
+    }
+
+    function updateSection() {
+        const [minimum, maximum] = sectionBounds();
+        zInput.min = minimum;
+        zInput.max = maximum;
+        if (sectionValues[plane] === null) {
+            const first = data.tiles_by_channel[channelIndex][0].levels.at(-1);
+            const length = axes().fixed === 0 ? first.depth
+                : axes().fixed === 1 ? first.height : first.width;
+            sectionValues[plane] = positions()[0][axes().fixed] + Math.floor(length / 2);
+        }
+        zInput.value = Math.max(minimum, Math.min(maximum, sectionValues[plane]));
+        sectionValues[plane] = Number(zInput.value);
+        document.getElementById('slice-axis').textContent = plane === 'xy' ? 'Z'
+            : plane === 'yz' ? 'X' : 'Y';
+        updateLabels();
+    }
+
+    function intersects(i) {
+        const axis = axes().fixed;
+        const base = data.tiles_by_channel[channelIndex][i].levels.at(-1);
+        const length = axis === 0 ? base.depth : axis === 1 ? base.height : base.width;
+        return Number(zInput.value) >= positions()[i][axis] &&
+            Number(zInput.value) < positions()[i][axis] + length;
+    }
 
     function message(text, error = false) {
         status.textContent = text;
@@ -53,31 +112,38 @@
     function showControls() {
         if (!viewer.viewport) return;
         const width = viewer.viewport.deltaPixelsFromPoints(
-            new OpenSeadragon.Point(data.tiles[0].levels.at(-1).width / baseWidth, 0)
+            new OpenSeadragon.Point(levelsFor(0).at(-1).width / baseWidth, 0)
         ).x;
-        overlays.forEach(overlay => { overlay.classList.toggle('is-hidden', width < 90); });
+        overlays.filter(Boolean).forEach(overlay => {
+            overlay.classList.toggle('is-hidden', width < 90);
+        });
     }
 
     function positionPoint(i) {
-        return new OpenSeadragon.Point(positions[i][2] / baseWidth, positions[i][1] / baseWidth);
+        const { horizontal, vertical, factor } = axes();
+        return new OpenSeadragon.Point(positions()[i][horizontal] / baseWidth,
+            positions()[i][vertical] * factor / baseWidth);
     }
 
     function centerPoint(i) {
-        const tile = data.tiles[i].levels.at(-1);
+        const tile = levelsFor(i).at(-1);
+        const origin = positionPoint(i);
         return new OpenSeadragon.Point(
-            (positions[i][2] + tile.width / 2) / baseWidth,
-            (positions[i][1] + tile.height / 2) / baseWidth
+            origin.x + tile.width / (2 * baseWidth),
+            origin.y + tile.height / (2 * baseWidth)
         );
     }
 
-    function moveTile(i, dy, dx) {
-        if (!dy && !dx) return;
-        positions[i][1] += dy;
-        positions[i][2] += dx;
+    function moveTile(i, vertical, horizontal) {
+        if (!vertical && !horizontal) return;
+        const axis = axes();
+        positions()[i][axis.vertical] += vertical;
+        positions()[i][axis.horizontal] += horizontal;
         items[i].setPosition(positionPoint(i), true);
         viewer.updateOverlay(overlays[i], centerPoint(i), OpenSeadragon.Placement.CENTER);
         dirty = true;
-        message('Unsaved tile positions.');
+        updateSection();
+        message(notice || 'Unsaved tile positions.');
     }
 
     function makeOverlay(i) {
@@ -103,7 +169,7 @@
     }
 
     function sourceFor(i) {
-        const levels = data.tiles[i].levels;
+        const levels = levelsFor(i);
         const source = new OpenSeadragon.TileSource({
             width: levels.at(-1).width, height: levels.at(-1).height,
             tileSize: data.tile_size, minLevel: 0, maxLevel: levels.length - 1
@@ -114,8 +180,10 @@
             Math.ceil(levels[level].height / data.tile_size)
         );
         source.getTileUrl = (level, x, y) => `${config.image_root}/${i}/${level}/${x}/${y}.png` +
-            `?z=${zInput.value}&lo=${lowInput.value}&hi=${highInput.value}` +
+            `?plane=${plane}&section=${zInput.value}&channel=${channelIndex}` +
+            `&lo=${lowInput.value}&hi=${highInput.value}` +
             `&flip_x=${Number(flipX)}&flip_y=${Number(flipY)}` +
+            `&p_z=${positions()[i][0]}&p_y=${positions()[i][1]}&p_x=${positions()[i][2]}` +
             (config.copy ? `&copy=${encodeURIComponent(config.copy)}` : '');
         return source;
     }
@@ -133,7 +201,7 @@
             button.setAttribute('aria-pressed', String(active));
         }
         // Compositing happens on the canvas; changing modes reuses loaded PNGs.
-        items.forEach(applyOverlapMode);
+        items.filter(Boolean).forEach(applyOverlapMode);
     }
 
     function drawImages(preserveView = false) {
@@ -144,11 +212,18 @@
         items.length = 0;
         overlays.length = 0;
         let added = 0;
-        data.tiles.forEach((tile, i) => {
+        const visible = positions().filter((_, i) => intersects(i)).length;
+        if (!visible) {
+            message('No tiles intersect the selected plane.');
+            return;
+        }
+        positions().forEach((position, i) => {
+            if (!intersects(i)) return;
+            const tile = levelsFor(i).at(-1);
+            const origin = positionPoint(i);
             viewer.addTiledImage({
-                tileSource: sourceFor(i), x: positions[i][2] / baseWidth,
-                y: positions[i][1] / baseWidth,
-                width: tile.levels.at(-1).width / baseWidth,
+                tileSource: sourceFor(i), x: origin.x, y: origin.y,
+                width: tile.width / baseWidth,
                 opacity: overlapMode === 'maximum' ? 1 : 0.8,
                 compositeOperation: overlapMode === 'maximum' ? 'lighten' : null,
                 success: event => {
@@ -158,11 +233,11 @@
                     overlays[i] = overlay;
                     viewer.addOverlay({ element: overlay, location: centerPoint(i),
                         placement: OpenSeadragon.Placement.CENTER, checkResize: false });
-                    if (++added === data.tiles.length) {
+                    if (++added === visible) {
                         if (viewportBounds) viewer.viewport.fitBounds(viewportBounds, true);
                         else viewer.viewport.goHome(true);
                         showControls();
-                        message(dirty ? 'Unsaved tile positions.' : 'Tiles loaded.');
+                        message(notice || (dirty ? 'Unsaved tile positions.' : 'Tiles loaded.'));
                     }
                 },
                 error: () => message(`Could not load tile ${i}.`, true)
@@ -171,12 +246,14 @@
     }
 
     function updateLabels() {
-        document.getElementById('z-value').textContent = `${zInput.value} / ${data.z_count - 1}`;
+        document.getElementById('z-value').textContent =
+            `${zInput.value} (${zInput.min}–${zInput.max})`;
         document.getElementById('contrast-value').textContent =
             `${Number(lowInput.value).toFixed(1)} – ${Number(highInput.value).toFixed(1)}`;
     }
 
     function queueReload() {
+        sectionValues[plane] = Number(zInput.value);
         updateLabels();
         clearTimeout(reloadTimer);
         reloadTimer = setTimeout(() => drawImages(true), 300);
@@ -207,8 +284,8 @@
             button.setAttribute('aria-pressed', String(active));
         }
         document.getElementById('tile-viewer').classList.toggle('move-mode', moveMode);
-        message(dirty ? 'Unsaved tile positions.' :
-            moveMode ? 'Move mode: drag a tile to reposition it.' : 'Pan mode: drag to navigate.');
+        message(notice || (dirty ? 'Unsaved tile positions.' :
+            moveMode ? 'Move mode: drag a tile to reposition it.' : 'Pan mode: drag to navigate.'));
     }
 
     function tileAt(viewportPoint) {
@@ -231,7 +308,7 @@
         const point = viewer.viewport.pointFromPixel(event.position, true);
         const index = tileAt(point);
         if (index >= 0) {
-            drag = { index, startPointer: event.position, startPosition: positions[index].slice(),
+            drag = { index, startPointer: event.position, startPosition: positions()[index].slice(),
                 moved: false };
         }
     });
@@ -242,10 +319,13 @@
             event.position.x - drag.startPointer.x,
             event.position.y - drag.startPointer.y
         ), true);
-        const y = drag.startPosition[1] + Math.round(offset.y * baseWidth);
-        const x = drag.startPosition[2] + Math.round(offset.x * baseWidth);
-        const dy = y - positions[drag.index][1];
-        const dx = x - positions[drag.index][2];
+        const axis = axes();
+        const vertical = drag.startPosition[axis.vertical] +
+            Math.round(offset.y * baseWidth / axis.factor);
+        const horizontal = drag.startPosition[axis.horizontal] +
+            Math.round(offset.x * baseWidth);
+        const dy = vertical - positions()[drag.index][axis.vertical];
+        const dx = horizontal - positions()[drag.index][axis.horizontal];
         if (dy || dx) {
             moveTile(drag.index, dy, dx);
             drag.moved = true;
@@ -272,6 +352,10 @@
         viewer.viewport.applyConstraints();
     });
     const saveButton = document.getElementById('save-positions');
+    const loadButton = document.getElementById('load-bigstitcher');
+    const previewButton = document.getElementById('preview-bigstitcher');
+    const xmlChoice = document.getElementById('bigstitcher-choice');
+    const xmlSelector = document.getElementById('bigstitcher-xml');
     const flipXButton = document.getElementById('flip-x');
     const flipYButton = document.getElementById('flip-y');
     function updateFlips() {
@@ -281,14 +365,20 @@
         }
     }
     async function savePositions() {
-        for (const button of [saveButton, flipXButton, flipYButton]) button.disabled = true;
+        for (const button of [saveButton, loadButton, flipXButton, flipYButton]) button.disabled = true;
         message('Saving positions…');
-        const payload = JSON.stringify({ positions_zyx: positions, flip_x: flipX, flip_y: flipY });
+        function payload() {
+            return JSON.stringify({ positions_zyx: positionsByChannel[0],
+                channels: data.channels.map((name, index) =>
+                    ({ name, positions_zyx: positionsByChannel[index] })),
+                flip_x: flipX, flip_y: flipY });
+        }
+        const snapshot = payload();
         try {
             const response = await fetch(config.save_url, {
                 method: 'POST', credentials: 'same-origin',
                 headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': config.csrf_token },
-                body: payload
+                body: snapshot
             });
             if (response.redirected) {
                 throw new Error('Sign-in expired. Sign in again before saving.');
@@ -299,29 +389,92 @@
             if (!response.ok || !result) {
                 throw new Error(result?.error || `Save failed (${response.status}).`);
             }
-            dirty = payload !== JSON.stringify({ positions_zyx: positions,
-                flip_x: flipX, flip_y: flipY });
+            dirty = snapshot !== payload();
+            if (!dirty) notice = '';
             message(dirty ? 'Saved; newer tile movements are unsaved.' : result.message);
         } catch (error) {
             message(error.message, true);
         } finally {
-            for (const button of [saveButton, flipXButton, flipYButton]) button.disabled = false;
+            for (const button of [saveButton, loadButton, flipXButton, flipYButton]) button.disabled = false;
         }
     }
     saveButton.addEventListener('click', savePositions);
+    async function jsonResponse(url, options = {}) {
+        const response = await fetch(url, { credentials: 'same-origin', ...options });
+        if (response.redirected) throw new Error('Sign-in expired. Sign in again.');
+        const result = (response.headers.get('Content-Type') || '').includes('application/json')
+            ? await response.json() : null;
+        if (!response.ok || !result) {
+            throw new Error(result?.error || `Could not load registration (${response.status}).`);
+        }
+        return result;
+    }
+    async function previewBigStitcher(xml) {
+        if (dirty && !window.confirm('Replace unsaved positions in every channel?')) return;
+        loadButton.disabled = true;
+        previewButton.disabled = true;
+        message('Loading BigStitcher registration…');
+        try {
+            const result = await jsonResponse(config.preview_url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': config.csrf_token },
+                body: JSON.stringify({ xml })
+            });
+            positionsByChannel.splice(0, positionsByChannel.length,
+                ...result.positions_by_channel.map(channel => channel.map(p => p.slice())));
+            dirty = true;
+            notice = `Loaded ${xml} (unsaved). ${result.warnings.join(' ')}`;
+            xmlChoice.classList.add('d-none');
+            updateSection();
+            drawImages();
+        } catch (error) {
+            message(error.message, true);
+        } finally {
+            loadButton.disabled = false;
+            previewButton.disabled = false;
+        }
+    }
+    loadButton.addEventListener('click', async () => {
+        loadButton.disabled = true;
+        message('Searching for BigStitcher XMLs…');
+        try {
+            const { xmls } = await jsonResponse(config.xmls_url);
+            if (!xmls.length) throw new Error('No BigStitcher XML found for this acquisition.');
+            if (xmls.length === 1) {
+                await previewBigStitcher(xmls[0]);
+            } else {
+                xmlSelector.replaceChildren(...xmls.map(xml => new Option(xml, xml)));
+                xmlChoice.classList.remove('d-none');
+                message('Select the registered BigStitcher XML to preview.');
+            }
+        } catch (error) {
+            message(error.message, true);
+        } finally {
+            loadButton.disabled = false;
+        }
+    });
+    previewButton.addEventListener('click', () => previewBigStitcher(xmlSelector.value));
     flipXButton.addEventListener('click', () => {
         flipX = !flipX;
         updateFlips();
         dirty = true;
         drawImages(true);
-        savePositions();
     });
     flipYButton.addEventListener('click', () => {
         flipY = !flipY;
         updateFlips();
         dirty = true;
         drawImages(true);
-        savePositions();
+    });
+    document.getElementById('channel').addEventListener('change', event => {
+        channelIndex = Number(event.target.value);
+        updateSection();
+        drawImages();
+    });
+    document.getElementById('plane').addEventListener('change', event => {
+        plane = event.target.value;
+        updateSection();
+        drawImages();
     });
     const selector = document.getElementById('acquisition');
     if (selector) selector.addEventListener('change', () => {
@@ -341,6 +494,7 @@
         }
     });
     updateLabels();
+    updateSection();
     updateFlips();
     drawImages();
 })();

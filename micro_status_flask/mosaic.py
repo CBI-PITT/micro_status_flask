@@ -12,6 +12,7 @@ import re
 import tempfile
 import time
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from statistics import median
 from threading import BoundedSemaphore
@@ -309,6 +310,12 @@ def _matching_manifest(root, group):
         positions = data['positions_zyx']
         if not _valid_positions(positions, len(group['channels'][0]['tiles'])):
             return None
+        if 'channels' in data and any(
+            'positions_zyx' in entry and not _valid_positions(entry['positions_zyx'],
+                                                               len(group['channels'][0]['tiles']))
+            for entry in data['channels']
+        ):
+            return None
         if any(type(data.get(key, False)) is not bool for key in ('flip_x', 'flip_y')):
             return None
         return data
@@ -321,6 +328,14 @@ def _valid_positions(positions, count):
             and all(isinstance(p, list) and len(p) == 3
                     and all(type(v) is int and abs(v) <= 100_000_000 for v in p)
                     for p in positions))
+
+
+def channel_positions(group, manifest):
+    """Return independent positions for every channel (legacy manifests share one list)."""
+    common = manifest['positions_zyx'] if manifest else group['stage_positions']
+    if manifest and 'channels' in manifest:
+        return [entry.get('positions_zyx', common) for entry in manifest['channels']]
+    return [common for _ in group['channels']]
 
 
 def _group(root, acquisition):
@@ -433,10 +448,25 @@ def _contrast(tiles):
 def view_data(root, group, manifest):
     tiles = group['channels'][0]['tiles']
     positions = manifest['positions_zyx'] if manifest else group['stage_positions']
+    by_channel = channel_positions(group, manifest)
+    tiles_by_channel = []
+    for channel in group['channels']:
+        tiles_by_channel.append([{'number': i, 'levels': [
+            {'width': level['shape'][-1], 'height': level['shape'][-2],
+             'depth': level['shape'][-3],
+             'yz_height': math.ceil(level['shape'][-3] * level['scale'][0] /
+                                    level['scale'][1]),
+             'xz_height': math.ceil(level['shape'][-3] * level['scale'][0] /
+                                    level['scale'][2])}
+            for level in reversed(tile['levels'])]
+        } for i, tile in enumerate(channel['tiles'])])
     return {
         'name': group['name'], 'rows': group['rows'], 'cols': group['cols'],
         'channels': [channel['name'] for channel in group['channels']],
         'saved': manifest is not None, 'positions_zyx': positions,
+        'positions_by_channel': by_channel, 'tiles_by_channel': tiles_by_channel,
+        'z_aspect_y': tiles[0]['levels'][0]['scale'][0] / tiles[0]['levels'][0]['scale'][1],
+        'z_aspect_x': tiles[0]['levels'][0]['scale'][0] / tiles[0]['levels'][0]['scale'][2],
         'flip_x': manifest.get('flip_x', False) if manifest else False,
         'flip_y': manifest.get('flip_y', False) if manifest else False,
         'z_count': max(tile['levels'][0]['shape'][-3] for tile in tiles),
@@ -453,6 +483,7 @@ def brightness_data(group, manifest, saved):
     """Assemble viewer context for the lighting adjustment page."""
     tiles = group['channels'][0]['tiles']
     positions = manifest['positions_zyx'] if manifest else group['stage_positions']
+    by_channel = channel_positions(group, manifest)
     defaults = [1.0] * len(tiles)
     saved_by_name = {channel['name']: channel['gains']
                      for channel in (saved or {}).get('channels', [])}
@@ -464,6 +495,11 @@ def brightness_data(group, manifest, saved):
         'arms': [_tile_arm(tile) for tile in tiles],
         'gain_limits': [GAIN_MIN, GAIN_MAX],
         'saved': saved is not None, 'positions_zyx': positions,
+        'positions_by_channel': by_channel,
+        'z_ranges': [[min(position[0] for position in channel_positions_zyx),
+                      max(position[0] + tile['levels'][0]['shape'][-3] - 1
+                          for position, tile in zip(channel_positions_zyx, channel['tiles']))]
+                     for channel_positions_zyx, channel in zip(by_channel, group['channels'])],
         'flip_x': manifest.get('flip_x', False) if manifest else False,
         'flip_y': manifest.get('flip_y', False) if manifest else False,
         'z_count': max(tile['levels'][0]['shape'][-3] for channel in group['channels']
@@ -546,7 +582,8 @@ def _image_plane(path, level, z):
 
 
 def render_patch(group, tile_index, level_index, col, row, base_z, low, high,
-                 channel_index=0, gain=1.0, flip_x=False, flip_y=False):
+                 channel_index=0, gain=1.0, flip_x=False, flip_y=False,
+                 positions_by_channel=None):
     import numpy as np
     from PIL import Image
 
@@ -566,7 +603,15 @@ def render_patch(group, tile_index, level_index, col, row, base_z, low, high,
     reference = group['channels'][0]['tiles'][0]['levels'][0]
     z_count = max(tile['levels'][0]['shape'][-3] for channel in group['channels']
                   for tile in channel['tiles'])
-    if not 0 <= base_z < z_count or x >= width or y >= height:
+    if positions_by_channel is not None:
+        channel_positions_zyx = positions_by_channel[channel_index]
+        first_z = min(position[0] for position in channel_positions_zyx)
+        last_z = max(position[0] + candidate['levels'][0]['shape'][-3]
+                     for position, candidate in zip(channel_positions_zyx, tiles))
+        if not first_z <= base_z < last_z:
+            raise MosaicError('Z-plane or image patch out of range.')
+    if (positions_by_channel is None and not 0 <= base_z < z_count
+            or x >= width or y >= height):
         raise MosaicError('Z-plane or image patch out of range.')
     if not all(math.isfinite(v) for v in (low, high)) or high <= low:
         raise MosaicError('Invalid contrast limits.')
@@ -578,7 +623,13 @@ def render_patch(group, tile_index, level_index, col, row, base_z, low, high,
     limits = np.iinfo(dtype) if dtype.kind in 'iu' else None
     if limits and (low < limits.min or high > limits.max):
         raise MosaicError('Contrast limits out of pixel range.')
-    physical_z = (reference['translation'][0] + base_z * reference['scale'][0])
+    if positions_by_channel is None:
+        physical_z = reference['translation'][0] + base_z * reference['scale'][0]
+    else:
+        position = positions_by_channel[channel_index][tile_index]
+        base_level = tile['levels'][0]
+        physical_z = (base_level['translation'][0] +
+                      (base_z - position[0]) * base_level['scale'][0])
     z = _round((physical_z - level['translation'][0]) / level['scale'][0])
     if z < 0 or z >= level['shape'][-3]:
         pixels = np.zeros((min(TILE_SIZE, height - y), min(TILE_SIZE, width - x)), dtype='uint8')
@@ -599,14 +650,80 @@ def render_patch(group, tile_index, level_index, col, row, base_z, low, high,
         pixels = np.nan_to_num(pixels, nan=low, posinf=high, neginf=low)
         pixels = (np.clip((pixels.astype('float32') * gain - low) * (255 / (high - low)), 0, 255)
                   .astype('uint8'))
-    from io import BytesIO
-
     output = BytesIO()
     Image.fromarray(pixels, mode='L').save(output, format='PNG')
     return output.getvalue()
 
 
-def save_positions(root, group, positions, flip_x=None, flip_y=None):
+def render_orthogonal_patch(group, positions_by_channel, plane, slice_index,
+                            channel_index, tile_index, level_index, col, row,
+                            low, high, flip_x=False, flip_y=False):
+    """Read a bounded YZ/XZ slab and rasterize its Z axis at physical aspect."""
+    import numpy as np
+    import zarr
+    from PIL import Image
+
+    if plane not in ('yz', 'xz') or not 0 <= channel_index < len(group['channels']):
+        raise MosaicError('Invalid plane or channel.')
+    tiles = group['channels'][channel_index]['tiles']
+    if not 0 <= tile_index < len(tiles):
+        raise MosaicError('Tile index out of range.')
+    tile = tiles[tile_index]
+    if not 0 <= level_index < len(tile['levels']) or col < 0 or row < 0:
+        raise MosaicError('Pyramid level or image patch out of range.')
+    if not all(math.isfinite(v) for v in (low, high)) or high <= low:
+        raise MosaicError('Invalid contrast limits.')
+    if type(flip_x) is not bool or type(flip_y) is not bool:
+        raise MosaicError('Tile flips must be booleans.')
+    dtype = np.dtype(tile['dtype'])
+    limits = np.iinfo(dtype) if dtype.kind in 'iu' else None
+    if limits and (low < limits.min or high > limits.max):
+        raise MosaicError('Contrast limits out of pixel range.')
+    level = tile['levels'][-1 - level_index]
+    shape = level['shape'][-3:]
+    base = tile['levels'][0]['shape'][-3:]
+    position = positions_by_channel[channel_index][tile_index]
+    fixed_axis = 2 if plane == 'yz' else 1
+    horizontal_axis = 1 if plane == 'yz' else 2
+    local_slice = slice_index - position[fixed_axis]
+    if not 0 <= local_slice < base[fixed_axis]:
+        raise MosaicError('The tile does not intersect this section.')
+    fixed = min(shape[fixed_axis] - 1,
+                int(local_slice * shape[fixed_axis] / base[fixed_axis]))
+    if (flip_x if fixed_axis == 2 else flip_y):
+        fixed = shape[fixed_axis] - 1 - fixed
+    ratio = level['scale'][0] / level['scale'][horizontal_axis]
+    width = shape[horizontal_axis]
+    height = math.ceil(shape[0] * ratio)
+    left, top = col * TILE_SIZE, row * TILE_SIZE
+    if left >= width or top >= height:
+        raise MosaicError('Image patch out of range.')
+    output_width = min(TILE_SIZE, width - left)
+    output_height = min(TILE_SIZE, height - top)
+    horizontal = np.arange(left, left + output_width)
+    if (flip_y if horizontal_axis == 1 else flip_x):
+        horizontal = width - 1 - horizontal
+    zs = np.minimum(shape[0] - 1, np.floor(
+        (np.arange(top, top + output_height) + .5) / ratio).astype(int))
+    h_min, h_max = int(horizontal.min()), int(horizontal.max())
+    z_min, z_max = int(zs.min()), int(zs.max())
+    array = zarr.open_array(str(tile['path'] / level['path']), mode='r')
+    prefix = (0,) * (len(tile['axes']) - 3)
+    selection = (slice(z_min, z_max + 1), slice(h_min, h_max + 1), fixed) if plane == 'yz' else (
+        slice(z_min, z_max + 1), fixed, slice(h_min, h_max + 1))
+    with IMAGE_READS:
+        slab = np.asarray(array[prefix + selection])
+    pixels = slab[np.ix_(zs - z_min, horizontal - h_min)]
+    pixels = np.nan_to_num(pixels, nan=low, posinf=high, neginf=low)
+    pixels = np.clip((pixels.astype('float32') - low) * (255 / (high - low)), 0, 255
+                     ).astype('uint8')
+    output = BytesIO()
+    Image.fromarray(pixels, mode='L').save(output, format='PNG')
+    return output.getvalue()
+
+
+def save_positions(root, group, positions, flip_x=None, flip_y=None,
+                   channels=None, allow_z=False):
     count = len(group['channels'][0]['tiles'])
     if not _valid_positions(positions, count):
         raise MosaicError('Expected one integer [z, y, x] position per tile.')
@@ -617,9 +734,23 @@ def save_positions(root, group, positions, flip_x=None, flip_y=None):
         flip_y = existing.get('flip_y', False) if existing else False
     if type(flip_x) is not bool or type(flip_y) is not bool:
         raise MosaicError('Tile flips must be booleans.')
-    baseline = existing['positions_zyx'] if existing else group['stage_positions']
-    if any(position[0] != baseline[i][0] for i, position in enumerate(positions)):
-        raise MosaicError('Tile z positions cannot be changed in the 2-D viewer.')
+    baseline = channel_positions(group, existing)
+    if channels is None:
+        all_positions = [positions] + baseline[1:]
+        if not existing:
+            all_positions = [positions for _ in group['channels']]
+    else:
+        if (not isinstance(channels, list) or len(channels) != len(group['channels'])
+                or any(not isinstance(entry, dict) or entry.get('name') != channel['name']
+                       or not _valid_positions(entry.get('positions_zyx'), count)
+                       for entry, channel in zip(channels, group['channels']))
+                or channels[0]['positions_zyx'] != positions):
+            raise MosaicError('Expected one [z, y, x] position list per channel.')
+        all_positions = [entry['positions_zyx'] for entry in channels]
+    if not allow_z and any(position[0] != old[i][0]
+                           for current, old in zip(all_positions, baseline)
+                           for i, position in enumerate(current)):
+        raise MosaicError('Tile z positions require per-channel XYZ positions.')
     tiles = group['channels'][0]['tiles']
     rows, cols = group['rows'], group['cols']
     sy, sx = tiles[0]['levels'][0]['shape'][-2:]
@@ -637,14 +768,20 @@ def save_positions(root, group, positions, flip_x=None, flip_y=None):
         'name': group['folder'].stem, 'mount_path': 'stitched.ome.zarr',
     }
     if existing:
+        data.update({key: value for key, value in existing.items()
+                     if key not in data and key not in ('row_direction', 'col_direction')})
         for key in ('overlap_yx', 'chunk_shape_zyx', 'blend', 'gzip_level',
                     'cache_chunks', 'max_concurrent_chunks', 'name', 'mount_path'):
             if key in existing:
                 data[key] = existing[key]
         if 'channels' in data:
             for channel, old in zip(data['channels'], existing['channels']):
-                if 'color' in old:
-                    channel['color'] = old['color']
+                channel.update({key: value for key, value in old.items()
+                                if key not in ('name', 'tiles', 'positions_zyx')})
+    if 'channels' in data:
+        for index, entry in enumerate(data['channels']):
+            if index:
+                entry['positions_zyx'] = all_positions[index]
     temp = None
     try:
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=root,

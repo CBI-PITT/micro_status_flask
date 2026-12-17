@@ -7,7 +7,15 @@
         <a href="{{ url_for('edit_dataset', dataset_id=dataset.id, copy=copy) }}">Back to dataset</a>
         <p class="small text-muted text-break mb-0">{{ copy_path }}</p>
     </div>
-    <button id="save-positions" type="button" class="btn btn-primary">Save positions</button>
+    <div class="d-grid gap-2">
+        <button id="save-positions" type="button" class="btn btn-primary">Save positions</button>
+        <button id="load-bigstitcher" type="button" class="btn btn-outline-primary">Load BigStitcher positions</button>
+        <div id="bigstitcher-choice" class="d-none">
+            <label class="form-label" for="bigstitcher-xml">Registration XML</label>
+            <select id="bigstitcher-xml" class="form-select mb-2"></select>
+            <button id="preview-bigstitcher" type="button" class="btn btn-outline-primary">Preview selected XML</button>
+        </div>
+    </div>
 </div>
 {% if acquisitions|length > 1 %}
 <div class="mb-3">
@@ -21,9 +29,27 @@
 {% else %}
 <p class="small text-muted">{{ data.name }}</p>
 {% endif %}
+<div class="row g-3 mb-3">
+    <div class="col-md-6">
+        <label for="channel" class="form-label">Channel</label>
+        <select id="channel" class="form-select">
+            {% for name in data.channels %}
+            <option value="{{ loop.index0 }}">{{ name }}</option>
+            {% endfor %}
+        </select>
+    </div>
+    <div class="col-md-6">
+        <label for="plane" class="form-label">Plane</label>
+        <select id="plane" class="form-select">
+            <option value="xy">XY</option>
+            <option value="yz">YZ</option>
+            <option value="xz">XZ</option>
+        </select>
+    </div>
+</div>
 <div class="row g-3 align-items-end mb-3">
     <div class="col-md-5">
-        <label for="z-plane" class="form-label">Z-plane: <span id="z-value"></span></label>
+        <label for="z-plane" class="form-label"><span id="slice-axis">Z</span>-plane: <span id="z-value"></span></label>
         <input id="z-plane" class="form-range" type="range" min="0" max="{{ data.z_count - 1 }}" value="{{ data.z_count // 2 }}">
     </div>
     <div class="col-md-5">
@@ -38,7 +64,7 @@
         <button type="button" id="zoom-out" class="btn btn-outline-secondary" aria-label="Zoom out">−</button>
     </div>
 </div>
-<p class="small mb-2">{{ data.rows }} rows × {{ data.cols }} columns · Displaying {{ data.channels[0] }}{% if data.channels|length > 1 %} (positions will apply to all {{ data.channels|length }} channels){% endif %}. Arrow buttons move one highest-resolution pixel; hold Shift for 10 pixels. Scroll to zoom.</p>
+<p class="small mb-2">{{ data.rows }} rows × {{ data.cols }} columns · XY moves X/Y; YZ moves Y/Z; XZ moves X/Z. Each channel has independent positions. Arrows move one source voxel (Shift for 10). Scroll to zoom.</p>
 <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
     <span class="small">Overlap view:</span>
     <div class="btn-group btn-group-sm" role="group" aria-label="Overlap display mode">
@@ -61,7 +87,7 @@
         <button id="flip-x" type="button" class="btn btn-outline-primary" aria-pressed="false">Flip X</button>
         <button id="flip-y" type="button" class="btn btn-outline-primary" aria-pressed="false">Flip Y</button>
     </div>
-    <span class="small text-muted">Each flip saves the mosaic and applies to virtual stitching.</span>
+    <span class="small text-muted">Flips apply to all channels when positions are saved.</span>
 </div>
 <div id="viewer-status" role="status" aria-live="polite" class="mb-2"></div>
 <div id="tile-viewer" aria-label="MesoSPIM tile alignment viewer"></div>
@@ -69,6 +95,8 @@
     'data': data,
     'image_root': url_for('mosaic_view', dataset_id=dataset.id) ~ '/tiles/' ~ acquisition,
     'save_url': url_for('save_mosaic_positions', dataset_id=dataset.id, acquisition=acquisition, copy=copy),
+    'xmls_url': url_for('mosaic_bigstitcher_xmls', dataset_id=dataset.id, acquisition=acquisition, copy=copy),
+    'preview_url': url_for('preview_bigstitcher_positions', dataset_id=dataset.id, acquisition=acquisition, copy=copy),
     'viewer_url': url_for('mosaic_view', dataset_id=dataset.id),
     'copy': copy,
     'csrf_token': csrf_token

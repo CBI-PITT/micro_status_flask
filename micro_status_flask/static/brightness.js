@@ -3,7 +3,7 @@
 
     const config = JSON.parse(document.getElementById('brightness-config').textContent);
     const data = config.data;
-    const positions = data.positions_zyx.map(position => position.slice());
+    const positionsByChannel = data.positions_by_channel;
     const gains = data.gains.map(channel => channel.map(gain => Number(gain)));
     const gainLimits = data.gain_limits;
     const baseWidth = data.tiles[0].levels.at(-1).width;
@@ -39,6 +39,16 @@
     const items = [];
     const overlays = [];
 
+    function positions() { return positionsByChannel[channelIndex]; }
+
+    function updateZRange() {
+        const [minimum, maximum] = data.z_ranges[channelIndex];
+        zInput.min = minimum;
+        zInput.max = maximum;
+        zInput.value = Math.max(minimum, Math.min(maximum, Number(zInput.value)));
+        updateLabels();
+    }
+
     function message(text, error = false) {
         status.textContent = text;
         status.className = error ? 'mb-2 text-danger' : 'mb-2 text-muted';
@@ -55,8 +65,8 @@
     function centerPoint(i) {
         const tile = data.tiles[i].levels.at(-1);
         return new OpenSeadragon.Point(
-            (positions[i][2] + tile.width / 2) / baseWidth,
-            (positions[i][1] + tile.height / 2) / baseWidth
+            (positions()[i][2] + tile.width / 2) / baseWidth,
+            (positions()[i][1] + tile.height / 2) / baseWidth
         );
     }
 
@@ -131,8 +141,8 @@
         let added = 0;
         data.tiles.forEach((tile, i) => {
             viewer.addTiledImage({
-                tileSource: sourceFor(i), x: positions[i][2] / baseWidth,
-                y: positions[i][1] / baseWidth,
+                tileSource: sourceFor(i), x: positions()[i][2] / baseWidth,
+                y: positions()[i][1] / baseWidth,
                 width: tile.levels.at(-1).width / baseWidth,
                 opacity: 0.8,
                 success: event => {
@@ -154,7 +164,8 @@
     }
 
     function updateLabels() {
-        document.getElementById('z-value').textContent = `${zInput.value} / ${data.z_count - 1}`;
+        document.getElementById('z-value').textContent =
+            `${zInput.value} (${zInput.min}–${zInput.max})`;
         document.getElementById('contrast-value').textContent =
             `${Number(lowInput.value).toFixed(1)} – ${Number(highInput.value).toFixed(1)}`;
     }
@@ -230,8 +241,9 @@
     });
     document.getElementById('channel').addEventListener('change', event => {
         channelIndex = Number(event.target.value);
+        updateZRange();
         message(`Displaying ${data.channels[channelIndex]}.`);
-        drawImages(true);
+        drawImages();
     });
     window.addEventListener('beforeunload', event => {
         if (dirty) {
@@ -240,5 +252,6 @@
         }
     });
     updateLabels();
+    updateZRange();
     drawImages();
 })();

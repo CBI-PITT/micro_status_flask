@@ -5,6 +5,7 @@ import sys
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from xml.etree import ElementTree as ET
 
 import numpy as np
 import pytest
@@ -13,6 +14,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'micro_status_flask'))
 import mosaic
+import bigstitcher_registration
 
 
 @pytest.fixture
@@ -97,12 +99,16 @@ def test_saved_tile_flips_preserve_positions_and_settings(dataset):
     assert mosaic.brightness_data(group, manifest, None)['flip_y'] is True
 
     manifest['channels'][0]['color'] = 'green'
+    manifest['channels'][1]['custom_channel_setting'] = 'kept'
+    manifest['custom_setting'] = 'kept'
     manifest['overlap_yx'] = [0.1, 0.2]
     path.write_text(json.dumps(manifest))
     mosaic.save_positions(dataset, group, original)
     saved = json.loads(path.read_text())
     assert saved['flip_y'] is True and saved['flip_x'] is False
     assert saved['channels'][0]['color'] == 'green'
+    assert saved['channels'][1]['custom_channel_setting'] == 'kept'
+    assert saved['custom_setting'] == 'kept'
     assert saved['overlap_yx'] == [0.1, 0.2]
     assert json.loads(mosaic.save_positions(dataset, group, original, flip_x=True,
                                             flip_y=False).read_text())['flip_x'] is True
@@ -351,3 +357,174 @@ def test_http_save_with_remember_cookie_and_no_session_csrf(dataset, monkeypatch
                            base_url='http://localhost')
     assert response.status_code == 200
     assert (dataset / 'mosaic.json').exists()
+
+
+def _registered_xml(dataset, group, stitched=True, zarr_path='scan.ome.zarr'):
+    root = ET.Element('SpimData')
+    sequence = ET.SubElement(root, 'SequenceDescription')
+    loader = ET.SubElement(sequence, 'ImageLoader')
+    ET.SubElement(loader, 'zarr', type='relative').text = zarr_path
+    zgroups = ET.SubElement(loader, 'zgroups')
+    setups = ET.SubElement(sequence, 'ViewSetups')
+    registrations = ET.SubElement(root, 'ViewRegistrations')
+    for channel_index, channel in enumerate(group['channels']):
+        for tile_index, tile in enumerate(channel['tiles']):
+            setup = channel_index * 4 + tile_index
+            ET.SubElement(zgroups, 'zgroup', setup=str(setup), path=tile['path'].name)
+            view = ET.SubElement(setups, 'ViewSetup')
+            ET.SubElement(view, 'id').text = str(setup)
+            ET.SubElement(view, 'size').text = '16 16 5'
+            ET.SubElement(ET.SubElement(view, 'voxelSize'), 'size').text = '1 1 1'
+            attributes = ET.SubElement(view, 'attributes')
+            ET.SubElement(attributes, 'channel').text = str(channel_index)
+            ET.SubElement(attributes, 'tile').text = str(tile_index)
+            registration = ET.SubElement(registrations, 'ViewRegistration',
+                                         setup=str(setup), timepoint='0')
+            transform = ET.SubElement(registration, 'ViewTransform')
+            ET.SubElement(transform, 'Name').text = ('Stitching Transform' if stitched
+                                                      else 'Calibration')
+            y, x = tile_index % 2 * 12, tile_index // 2 * 12
+            z = channel_index * 2 + (tile_index == 1)
+            ET.SubElement(transform, 'affine').text = (
+                f'1 0 0 {x} 0 1 0 {y} 0 0 1 {int(z)}')
+    path = dataset / 'scan.ome.zarr.xml'
+    ET.ElementTree(root).write(path)
+    return path
+
+
+def test_registered_xml_discovers_matching_collection_and_all_channels(dataset):
+    group, _ = mosaic.load_group(dataset, 0)
+    path = _registered_xml(dataset, group, zarr_path='missing/scan.ome.zarr')
+    assert bigstitcher_registration.discover_xmls(dataset, group) == [path.name]
+    positions, warnings = bigstitcher_registration.registered_positions(path.name,
+                                                                         dataset, group)
+    assert positions[0][1] == [1, 12, 0]
+    assert positions[1][0] == [2, 0, 0]
+    assert 'rounding' in warnings[0]
+    assert not (dataset / 'mosaic.json').exists()
+    xml = ET.parse(path)
+    for size in xml.findall('./SequenceDescription/ViewSetups/ViewSetup/voxelSize/size'):
+        size.text = '1 1 2'
+    xml.write(path)
+    scaled, _ = bigstitcher_registration.registered_positions(path.name, dataset, group)
+    assert scaled[1][0] == [1, 0, 0]
+
+    with pytest.raises(mosaic.MosaicError, match='inside the selected dataset copy'):
+        bigstitcher_registration.registered_positions('../other.xml', dataset, group)
+    _registered_xml(dataset, group, stitched=False)
+    with pytest.raises(mosaic.MosaicError, match='Stitching Transform'):
+        bigstitcher_registration.registered_positions(path.name, dataset, group)
+    shutil.copytree(dataset / 'scan.ome.zarr', dataset / 'second.ome.zarr')
+    xml = ET.parse(path)
+    xml.find('./SequenceDescription/ImageLoader/zarr').text = 'second.ome.zarr'
+    xml.write(path)
+    assert bigstitcher_registration.discover_xmls(dataset, group) == []
+    with pytest.raises(mosaic.MosaicError, match='different acquisition'):
+        bigstitcher_registration.registered_positions(path.name, dataset, group)
+
+
+def test_per_channel_positions_and_orthogonal_sampling(dataset):
+    group, _ = mosaic.load_group(dataset, 0)
+    positions = [[point.copy() for point in group['stage_positions']]
+                 for _ in group['channels']]
+    positions[0][0][0] = 2
+    positions[1][0] = [3, 1, 0]
+    channels = [{'name': channel['name'], 'positions_zyx': channel_positions}
+                for channel, channel_positions in zip(group['channels'], positions)]
+    path = mosaic.save_positions(dataset, group, positions[0], channels=channels, allow_z=True)
+    saved = json.loads(path.read_text())
+    assert saved['positions_zyx'] == positions[0]
+    assert saved['channels'][1]['positions_zyx'] == positions[1]
+    group, manifest = mosaic.load_group(dataset, 0)
+    assert mosaic.channel_positions(group, manifest) == positions
+    assert mosaic.view_data(dataset, group, manifest)['positions_by_channel'] == positions
+    lighting = mosaic.brightness_data(group, manifest, None)
+    assert lighting['positions_by_channel'] == positions
+    assert lighting['z_ranges'][1][0] == 0  # the remaining tiles start at stage Z
+    from virtual_mesospim.config import load_mosaic_configs
+    configs = load_mosaic_configs(path)
+    assert configs[1].positions_zyx == tuple(map(tuple, positions[1]))
+    assert Image.open(BytesIO(mosaic.render_patch(
+        group, 0, 1, 0, 0, 2, 0, 200,
+        positions_by_channel=positions))).getpixel((0, 0)) == 127
+    assert Image.open(BytesIO(mosaic.render_patch(
+        group, 0, 1, 0, 0, 0, 0, 200,
+        positions_by_channel=positions))).getpixel((0, 0)) == 0
+
+    source = group['channels'][1]['tiles'][0]['path'] / '0'
+    array = zarr.open_array(str(source), mode='r+')
+    for z in range(5):
+        array[z, :, :] = 20 * z + 2 * np.arange(16)[:, None] + np.arange(16)
+    yz = mosaic.render_orthogonal_patch(group, positions, 'yz', 3, 1, 0, 1,
+                                        0, 0, 0, 255)
+    xz = mosaic.render_orthogonal_patch(group, positions, 'xz', 3, 1, 0, 1,
+                                        0, 0, 0, 255)
+    assert Image.open(BytesIO(yz)).getpixel((1, 4)) == 85  # local z=4, y=1, x=3
+    assert Image.open(BytesIO(xz)).getpixel((3, 4)) == 87  # local z=4, y=2, x=3
+    flipped = mosaic.render_orthogonal_patch(group, positions, 'yz', 3, 1, 0, 1,
+                                             0, 0, 0, 255, flip_x=True, flip_y=True)
+    assert Image.open(BytesIO(flipped)).getpixel((1, 4)) == 120  # z=4, y=14, x=12
+    with pytest.raises(mosaic.MosaicError, match='does not intersect'):
+        mosaic.render_orthogonal_patch(group, positions, 'yz', 20, 1, 0, 1,
+                                       0, 0, 0, 255)
+    for channel in group['channels']:
+        for tile in channel['tiles']:
+            tile['levels'][0]['scale'][0] = 2
+            tile['levels'][1]['scale'][0] = 4
+    view = mosaic.view_data(dataset, group, manifest)
+    assert view['z_aspect_y'] == 2
+    assert view['tiles_by_channel'][1][0]['levels'][-1]['yz_height'] == 10
+    doubled = mosaic.render_orthogonal_patch(group, positions, 'yz', 3, 1, 0, 1,
+                                             0, 0, 0, 255)
+    assert Image.open(BytesIO(doubled)).size == (16, 10)
+    assert Image.open(BytesIO(doubled)).getpixel((1, 4)) == 45
+    saved['channels'][1]['positions_zyx'].pop()
+    path.write_text(json.dumps(saved))
+    assert mosaic.load_group(dataset, 0)[1] is None
+
+
+def test_bigstitcher_preview_route_then_save_tuned_channels(dataset, monkeypatch):
+    pytest.importorskip('flask_sqlalchemy')
+    import app as app_module
+
+    group, _ = mosaic.load_group(dataset, 0)
+    _registered_xml(dataset, group)
+    monkeypatch.setattr(app_module, 'mosaic_dataset', lambda dataset_id: SimpleNamespace(
+        id=dataset_id, name='Test dataset', modality='mesospim',
+        path_on_fast_store=str(dataset), path_on_hive=None, moved=False))
+    monkeypatch.setitem(app_module.app.config, 'TESTING', True)
+    monkeypatch.setitem(app_module.app.config, 'SESSION_COOKIE_SECURE', False)
+    client = app_module.app.test_client()
+    with client.session_transaction() as session:
+        session['_user_id'] = 'CBI_Admin'
+        session['_fresh'] = True
+    page = client.get('/datasets/1/mosaic').get_data(as_text=True)
+    config = json.loads(re.search(r'<script id="mosaic-config" type="application/json">(.*?)</script>',
+                                  page, re.S).group(1))
+    assert 'id="plane"' in page and 'id="channel"' in page
+    assert 'id="load-bigstitcher"' in page
+    assert client.get(config['xmls_url']).json['xmls'] == ['scan.ome.zarr.xml']
+    assert client.post(config['preview_url'], json={'xml': 'scan.ome.zarr.xml'}).status_code == 403
+    assert client.post(config['preview_url'], json={'xml': '../outside.xml'},
+                       headers={'X-CSRF-Token': config['csrf_token']}).status_code == 400
+    preview = client.post(config['preview_url'], json={'xml': 'scan.ome.zarr.xml'},
+                          headers={'X-CSRF-Token': config['csrf_token']})
+    assert preview.status_code == 200
+    assert not (dataset / 'mosaic.json').exists()
+    positions = preview.json['positions_by_channel']
+    positions[0][1][0] += 1
+    positions[1][0][1] += 1
+    payload = {'positions_zyx': positions[0], 'channels': [
+        {'name': name, 'positions_zyx': channel}
+        for name, channel in zip(config['data']['channels'], positions)]}
+    saved = client.post(config['save_url'], json=payload,
+                        headers={'X-CSRF-Token': config['csrf_token']})
+    assert saved.status_code == 200
+    assert mosaic.channel_positions(*mosaic.load_group(dataset, 0)) == positions
+    lighting_url = '/datasets/1/brightness/tiles/0/1/0/1/0/0.png?lo=0&hi=200'
+    assert client.get(lighting_url + '&z=0').status_code == 400
+    assert client.get(lighting_url + '&z=2').status_code == 200
+    yz_url = '/datasets/1/mosaic/tiles/0/0/1/0/0.png?plane=yz&section=1&channel=1&lo=0&hi=200'
+    assert Image.open(BytesIO(client.get(yz_url).data)).size == (16, 5)
+    assert client.get(yz_url + '&p_z=3&p_y=0&p_x=9').status_code == 400
+    assert client.get(yz_url + '&p_z=3&p_y=0&p_x=0').status_code == 200

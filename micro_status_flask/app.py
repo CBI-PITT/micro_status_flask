@@ -19,13 +19,15 @@ from itsdangerous import BadSignature, URLSafeTimedSerializer
 
 import settings
 from auth import setup_auth
+from bigstitcher_registration import discover_xmls, registered_positions
 from dataset_copies import list_trashed_decon, restore_decon
 from decon_rerun import (decon_rerun_roots, decon_source_copy, move_invalid_decon_aside,
                          raw_copy_available, rerun_decon_command, rollback_decon_backup)
 from forms import DatasetForm, EditDatasetForm, RSCMEditDatasetForm
-from mosaic import (MosaicError, brightness_data, dataset_copy_roots, dataset_directory,
-                    list_acquisitions, load_gains, load_group, render_patch,
-                    save_gains, save_positions, view_data)
+from mosaic import (MosaicError, brightness_data, channel_positions, dataset_copy_roots,
+                     dataset_directory, list_acquisitions, load_gains, load_group,
+                     render_orthogonal_patch, render_patch, save_gains, save_positions,
+                     view_data)
 from models import CLNumber, db, Dataset, PI
 
 app = Flask(__name__)
@@ -464,7 +466,10 @@ def mosaic_patch(dataset_id, acquisition, tile_index, level_index, col, row):
     try:
         root = dataset_directory(dataset, request.args.get('copy'))
         group, manifest = load_group(root, acquisition)
-        z = int(request.args['z'])
+        section = int(request.args['section'] if 'section' in request.args
+                      else request.args['z'])
+        plane = request.args.get('plane', 'xy')
+        channel_index = int(request.args.get('channel', 0))
         low = float(request.args['lo'])
         high = float(request.args['hi'])
         flip_x = request.args.get('flip_x', str(int(manifest.get('flip_x', False)))
@@ -473,12 +478,75 @@ def mosaic_patch(dataset_id, acquisition, tile_index, level_index, col, row):
                                   if manifest else '0')
         if flip_x not in ('0', '1') or flip_y not in ('0', '1'):
             raise MosaicError('Invalid tile flip setting.')
-        image = render_patch(group, tile_index, level_index, col, row, z, low, high,
-                             flip_x=flip_x == '1', flip_y=flip_y == '1')
+        positions = channel_positions(group, manifest)
+        supplied = [request.args.get(key) for key in ('p_z', 'p_y', 'p_x')]
+        if any(value is not None for value in supplied):
+            if any(value is None for value in supplied):
+                raise MosaicError('Incomplete tile position.')
+            origin = [int(value) for value in supplied]
+            if any(abs(value) > 100_000_000 for value in origin):
+                raise MosaicError('Tile position out of range.')
+            if not 0 <= channel_index < len(positions) or not 0 <= tile_index < len(positions[0]):
+                raise MosaicError('Tile index out of range.')
+            positions = [list(channel) for channel in positions]
+            positions[channel_index][tile_index] = origin
+        if plane == 'xy':
+            image = render_patch(group, tile_index, level_index, col, row,
+                                 section, low, high, channel_index=channel_index,
+                                 flip_x=flip_x == '1', flip_y=flip_y == '1',
+                                 positions_by_channel=positions)
+        else:
+            image = render_orthogonal_patch(
+                group, positions, plane, section, channel_index, tile_index,
+                level_index, col, row, low, high,
+                flip_x=flip_x == '1', flip_y=flip_y == '1')
     except (MosaicError, ValueError, KeyError) as exc:
         abort(400, description=str(exc))
     return Response(image, mimetype='image/png',
                     headers={'Cache-Control': 'private, max-age=60'})
+
+
+@app.route('/datasets/<int:dataset_id>/mosaic/bigstitcher/<int:acquisition>/xmls')
+@login_required
+def mosaic_bigstitcher_xmls(dataset_id, acquisition):
+    dataset = mosaic_dataset(dataset_id)
+    try:
+        root = dataset_directory(dataset, request.args.get('copy'))
+        group, _ = load_group(root, acquisition)
+        return jsonify(xmls=discover_xmls(root, group))
+    except MosaicError as exc:
+        return jsonify(error=str(exc)), 400
+    except OSError as exc:
+        return jsonify(error=f'Could not search for BigStitcher XMLs: {exc}'), 500
+
+
+@app.route('/datasets/<int:dataset_id>/mosaic/bigstitcher/<int:acquisition>/preview',
+           methods=['POST'])
+@login_required
+def preview_bigstitcher_positions(dataset_id, acquisition):
+    dataset = mosaic_dataset(dataset_id)
+    copy = request.args.get('copy')
+    try:
+        token_data = mosaic_token_serializer().loads(
+            request.headers.get('X-CSRF-Token', ''), max_age=MOSAIC_TOKEN_MAX_AGE)
+    except BadSignature:
+        return jsonify(error='Load authorization expired or invalid. Reopen the viewer.'), 403
+    if token_data != copy_token_data(dataset_id, copy, acquisition):
+        return jsonify(error='Load authorization does not match this dataset.'), 403
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not isinstance(body.get('xml'), str):
+        return jsonify(error='Select a BigStitcher XML for this acquisition.'), 400
+    try:
+        root = dataset_directory(dataset, copy)
+        group, manifest = load_group(root, acquisition)
+        if body['xml'] not in discover_xmls(root, group):
+            raise MosaicError('BigStitcher XML not found for this acquisition.')
+        positions, warnings = registered_positions(body['xml'], root, group, manifest)
+    except MosaicError as exc:
+        return jsonify(error=str(exc)), 400
+    except OSError as exc:
+        return jsonify(error=f'Could not load BigStitcher XML: {exc}'), 500
+    return jsonify(positions_by_channel=positions, warnings=warnings)
 
 
 @app.route('/datasets/<int:dataset_id>/mosaic/positions/<int:acquisition>', methods=['POST'])
@@ -504,7 +572,9 @@ def save_mosaic_positions(dataset_id, acquisition):
         if any(key in body and type(body[key]) is not bool for key in ('flip_x', 'flip_y')):
             raise MosaicError('Tile flips must be booleans.')
         path = save_positions(root, group, body.get('positions_zyx'),
-                              flip_x=body.get('flip_x'), flip_y=body.get('flip_y'))
+                              flip_x=body.get('flip_x'), flip_y=body.get('flip_y'),
+                              channels=body.get('channels'),
+                              allow_z='channels' in body)
     except MosaicError as exc:
         return jsonify(error=str(exc)), 400
     except OSError as exc:
@@ -552,7 +622,8 @@ def brightness_patch(dataset_id, acquisition, channel_index, tile_index, level_i
         image = render_patch(group, tile_index, level_index, col, row, z, low, high,
                              channel_index=channel_index, gain=gain,
                              flip_x=manifest.get('flip_x', False) if manifest else False,
-                             flip_y=manifest.get('flip_y', False) if manifest else False)
+                             flip_y=manifest.get('flip_y', False) if manifest else False,
+                             positions_by_channel=channel_positions(group, manifest))
     except (MosaicError, ValueError, KeyError) as exc:
         abort(400, description=str(exc))
     return Response(image, mimetype='image/png',

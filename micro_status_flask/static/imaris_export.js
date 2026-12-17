@@ -3,7 +3,7 @@
 
     const config = JSON.parse(document.getElementById('imaris-config').textContent);
     const data = config.data;
-    const positions = data.positions_zyx;
+    const positionsByChannel = data.positions_by_channel;
     const baseWidth = data.tiles[0].levels.at(-1).width;
     const zeroTiles = new Set();
     const status = document.getElementById('viewer-status');
@@ -33,6 +33,16 @@
         visibilityRatio: 0.1
     });
     const overlays = [];
+
+    function positions() { return positionsByChannel[channelIndex]; }
+
+    function updateZRange() {
+        const [minimum, maximum] = data.z_ranges[channelIndex];
+        zInput.min = minimum;
+        zInput.max = maximum;
+        zInput.value = Math.max(minimum, Math.min(maximum, Number(zInput.value)));
+        updateLabels();
+    }
 
     function message(text, error = false) {
         status.textContent = text;
@@ -103,16 +113,16 @@
             const width = tile.levels.at(-1).width;
             const height = tile.levels.at(-1).height;
             viewer.addTiledImage({
-                tileSource: sourceFor(i), x: positions[i][2] / baseWidth,
-                y: positions[i][1] / baseWidth, width: width / baseWidth,
+                tileSource: sourceFor(i), x: positions()[i][2] / baseWidth,
+                y: positions()[i][1] / baseWidth, width: width / baseWidth,
                 opacity: 0.8,
                 success: () => {
                     overlays[i] = makeOverlay(i);
                     viewer.addOverlay({
                         element: overlays[i],
                         location: new OpenSeadragon.Point(
-                            (positions[i][2] + width / 2) / baseWidth,
-                            (positions[i][1] + height / 2) / baseWidth),
+                            (positions()[i][2] + width / 2) / baseWidth,
+                            (positions()[i][1] + height / 2) / baseWidth),
                         placement: OpenSeadragon.Placement.CENTER, checkResize: false
                     });
                     updateBadge(i);
@@ -128,7 +138,8 @@
     }
 
     function updateLabels() {
-        document.getElementById('z-value').textContent = `${zInput.value} / ${data.z_count - 1}`;
+        document.getElementById('z-value').textContent =
+            `${zInput.value} (${zInput.min}–${zInput.max})`;
         document.getElementById('contrast-value').textContent =
             `${Number(lowInput.value).toFixed(1)} – ${Number(highInput.value).toFixed(1)}`;
     }
@@ -147,8 +158,8 @@
         // Match the drawing order in overlapping regions: the last tile is on top.
         for (let i = data.tiles.length - 1; i >= 0; i--) {
             const tile = data.tiles[i].levels.at(-1);
-            if (x >= positions[i][2] && x < positions[i][2] + tile.width &&
-                y >= positions[i][1] && y < positions[i][1] + tile.height) {
+            if (x >= positions()[i][2] && x < positions()[i][2] + tile.width &&
+                y >= positions()[i][1] && y < positions()[i][1] + tile.height) {
                 event.preventDefaultAction = true;
                 toggleTile(i);
                 break;
@@ -179,7 +190,8 @@
     });
     document.getElementById('channel').addEventListener('change', event => {
         channelIndex = Number(event.target.value);
-        drawImages(true);
+        updateZRange();
+        drawImages();
     });
     const acquisitionSelector = document.getElementById('acquisition');
     if (acquisitionSelector) acquisitionSelector.addEventListener('change', () => {
@@ -205,6 +217,7 @@
         }
     });
     updateLevels();
+    updateZRange();
     updateLabels();
     drawImages();
 })();
