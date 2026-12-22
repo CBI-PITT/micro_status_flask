@@ -29,72 +29,73 @@
 {% else %}
 <p class="small text-muted">{{ data.name }}</p>
 {% endif %}
-<div class="row g-3 mb-3">
-    <div class="col-md-6">
-        <label for="channel" class="form-label">Channel</label>
-        <div class="input-group">
-            <select id="channel" class="form-select">
+<div class="row g-4 mb-3 tile-tools-layout">
+    <div class="col-lg-2">
+        <div class="mb-3">
+            <label for="channel" class="form-label">Channel</label>
+            <select id="channel" class="form-select mb-2">
                 {% for name in data.channels %}
                 <option value="{{ loop.index0 }}">{{ name }}</option>
                 {% endfor %}
             </select>
-            <button id="copy-channel-positions" type="button" class="btn btn-outline-secondary"
+            <button id="copy-channel-positions" type="button"
+                    class="btn btn-sm btn-outline-secondary w-100"
                     {% if data.channels|length < 2 %}disabled{% endif %}>Copy positions to other channels</button>
         </div>
+        <div class="mb-3">
+            <label for="plane" class="form-label">Plane</label>
+            <select id="plane" class="form-select">
+                <option value="xy">XY</option>
+                <option value="yz">YZ</option>
+                <option value="xz">XZ</option>
+            </select>
+        </div>
+        <div class="mb-3">
+            <label class="form-label" for="contrast-low">Contrast: <span id="contrast-value"></span></label>
+            <div class="contrast-slider">
+                <input id="contrast-low" type="range" aria-label="Lower contrast limit">
+                <input id="contrast-high" type="range" aria-label="Upper contrast limit">
+            </div>
+        </div>
+        <div class="d-flex gap-2 mb-3">
+            <button type="button" id="zoom-in" class="btn btn-outline-secondary" aria-label="Zoom in">+</button>
+            <button type="button" id="zoom-out" class="btn btn-outline-secondary" aria-label="Zoom out">−</button>
+        </div>
+        <div class="mb-3">
+            <span class="form-label d-block">Overlap view:</span>
+            <div class="btn-group btn-group-sm" role="group" aria-label="Overlap display mode">
+                <button id="overlap-maximum" type="button" class="btn btn-outline-primary active" aria-pressed="true">Maximum</button>
+                <button id="overlap-blend" type="button" class="btn btn-outline-primary" aria-pressed="false">Blend</button>
+            </div>
+            <div class="form-text">Maximum shows the brighter pixel from either tile at the selected Z-plane; Blend shows translucent tiles.</div>
+        </div>
+        <div class="mb-3">
+            <span class="form-label d-block">Mouse drag:</span>
+            <div class="btn-group btn-group-sm" role="group" aria-label="Mouse drag mode">
+                <button id="pan-mode" type="button" class="btn btn-outline-primary active" aria-pressed="true">Pan</button>
+                <button id="move-mode" type="button" class="btn btn-outline-primary" aria-pressed="false">Move tiles</button>
+            </div>
+            <div class="form-text">In Move mode, drag a tile to reposition it; drag the background to pan.</div>
+        </div>
+        <div class="mb-3">
+            <span class="form-label d-block">Mirror each tile:</span>
+            <div class="btn-group btn-group-sm" role="group" aria-label="Tile pixel flips">
+                <button id="flip-x" type="button" class="btn btn-outline-primary" aria-pressed="false">Flip X</button>
+                <button id="flip-y" type="button" class="btn btn-outline-primary" aria-pressed="false">Flip Y</button>
+            </div>
+            <div class="form-text">Flips apply to all channels when positions are saved.</div>
+        </div>
+        <p class="small text-muted mb-0">{{ data.rows }} rows × {{ data.cols }} columns · XY moves X/Y; YZ moves Y/Z; XZ moves X/Z. Each channel has independent positions. Arrows move one source voxel (Shift for 10). Scroll to zoom.</p>
     </div>
-    <div class="col-md-6">
-        <label for="plane" class="form-label">Plane</label>
-        <select id="plane" class="form-select">
-            <option value="xy">XY</option>
-            <option value="yz">YZ</option>
-            <option value="xz">XZ</option>
-        </select>
-    </div>
-</div>
-<div class="row g-3 align-items-end mb-3">
-    <div class="col-md-5">
-        <label for="z-plane" class="form-label"><span id="slice-axis">Z</span>-plane: <span id="z-value"></span></label>
-        <input id="z-plane" class="form-range" type="range" min="0" max="{{ data.z_count - 1 }}" value="{{ data.z_count // 2 }}">
-    </div>
-    <div class="col-md-5">
-        <label class="form-label" for="contrast-low">Contrast: <span id="contrast-value"></span></label>
-        <div class="contrast-slider">
-            <input id="contrast-low" type="range" aria-label="Lower contrast limit">
-            <input id="contrast-high" type="range" aria-label="Upper contrast limit">
+    <div class="col-lg-10">
+        <div id="viewer-status" role="status" aria-live="polite" class="mb-2"></div>
+        <div id="tile-viewer" aria-label="MesoSPIM tile alignment viewer"></div>
+        <div class="mt-3">
+            <label for="z-plane" class="form-label"><span id="slice-axis">Z</span>-plane: <span id="z-value"></span></label>
+            <input id="z-plane" class="form-range" type="range" min="0" max="{{ data.z_count - 1 }}" value="{{ data.z_count // 2 }}">
         </div>
     </div>
-    <div class="col-md-2">
-        <button type="button" id="zoom-in" class="btn btn-outline-secondary" aria-label="Zoom in">+</button>
-        <button type="button" id="zoom-out" class="btn btn-outline-secondary" aria-label="Zoom out">−</button>
-    </div>
 </div>
-<p class="small mb-2">{{ data.rows }} rows × {{ data.cols }} columns · XY moves X/Y; YZ moves Y/Z; XZ moves X/Z. Each channel has independent positions. Arrows move one source voxel (Shift for 10). Scroll to zoom.</p>
-<div class="d-flex flex-wrap align-items-center gap-2 mb-2">
-    <span class="small">Overlap view:</span>
-    <div class="btn-group btn-group-sm" role="group" aria-label="Overlap display mode">
-        <button id="overlap-maximum" type="button" class="btn btn-outline-primary active" aria-pressed="true">Maximum</button>
-        <button id="overlap-blend" type="button" class="btn btn-outline-primary" aria-pressed="false">Blend</button>
-    </div>
-    <span class="small text-muted">Maximum shows the brighter pixel from either tile at the selected Z-plane; Blend shows translucent tiles.</span>
-</div>
-<div class="d-flex align-items-center gap-2 mb-2">
-    <span class="small">Mouse drag:</span>
-    <div class="btn-group btn-group-sm" role="group" aria-label="Mouse drag mode">
-        <button id="pan-mode" type="button" class="btn btn-outline-primary active" aria-pressed="true">Pan</button>
-        <button id="move-mode" type="button" class="btn btn-outline-primary" aria-pressed="false">Move tiles</button>
-    </div>
-    <span class="small text-muted">In Move mode, drag a tile to reposition it; drag the background to pan.</span>
-</div>
-<div class="d-flex align-items-center gap-2 mb-2">
-    <span class="small">Mirror each tile:</span>
-    <div class="btn-group btn-group-sm" role="group" aria-label="Tile pixel flips">
-        <button id="flip-x" type="button" class="btn btn-outline-primary" aria-pressed="false">Flip X</button>
-        <button id="flip-y" type="button" class="btn btn-outline-primary" aria-pressed="false">Flip Y</button>
-    </div>
-    <span class="small text-muted">Flips apply to all channels when positions are saved.</span>
-</div>
-<div id="viewer-status" role="status" aria-live="polite" class="mb-2"></div>
-<div id="tile-viewer" aria-label="MesoSPIM tile alignment viewer"></div>
 <script id="mosaic-config" type="application/json">{{ {
     'data': data,
     'image_root': url_for('mosaic_view', dataset_id=dataset.id) ~ '/tiles/' ~ acquisition,
