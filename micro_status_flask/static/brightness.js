@@ -25,6 +25,8 @@
     let channelIndex = 0;
     let dirty = false;
     let reloadTimer;
+    const pendingTiles = new Set();
+    let fullReload = false;
 
     if (!window.OpenSeadragon) {
         status.textContent = 'The zoomable image viewer could not be loaded.';
@@ -110,7 +112,7 @@
         dirty = true;
         overlays[i].querySelector('.multiplier').textContent = `×${value.toFixed(2)}`;
         message('Unsaved brightness adjustments.');
-        queueReload();
+        queueReload(i);
     }
 
     function sourceFor(i) {
@@ -132,21 +134,49 @@
         return source;
     }
 
+    function tileOptions(i) {
+        return {
+            tileSource: sourceFor(i), x: positions()[i][2] / baseWidth,
+            y: positions()[i][1] / baseWidth,
+            width: data.tiles[i].levels.at(-1).width / baseWidth,
+            opacity: 1, compositeOperation: 'lighten'
+        };
+    }
+
+    function refreshTile(i) {
+        const index = items[i] ? viewer.world.getIndexOfItem(items[i]) : -1;
+        if (index < 0) {
+            drawImages(true);
+            return;
+        }
+        viewer.addTiledImage({
+            ...tileOptions(i), replace: true, index: index,
+            success: event => {
+                items[i] = event.item;
+                event.item.setOpacity(1);
+                event.item.setCompositeOperation('lighten');
+            },
+            error: () => message(`Could not load tile ${i}.`, true)
+        });
+    }
+
     function drawImages(preserveView = false) {
+        clearTimeout(reloadTimer);
+        pendingTiles.clear();
+        fullReload = false;
         const viewportBounds = preserveView && viewer.viewport ? viewer.viewport.getBounds(true) : null;
         viewer.clearOverlays();
         viewer.world.removeAll();
         items.length = 0;
         overlays.length = 0;
         let added = 0;
-        data.tiles.forEach((tile, i) => {
+        data.tiles.forEach((_, i) => {
             viewer.addTiledImage({
-                tileSource: sourceFor(i), x: positions()[i][2] / baseWidth,
-                y: positions()[i][1] / baseWidth,
-                width: tile.levels.at(-1).width / baseWidth,
-                opacity: 0.8,
+                ...tileOptions(i),
                 success: event => {
                     items[i] = event.item;
+                    event.item.setOpacity(1);
+                    event.item.setCompositeOperation('lighten');
                     overlays[i] = makeOverlay(i);
                     viewer.addOverlay({ element: overlays[i], location: centerPoint(i),
                         placement: OpenSeadragon.Placement.CENTER, checkResize: false });
@@ -170,10 +200,24 @@
             `${Number(lowInput.value).toFixed(1)} – ${Number(highInput.value).toFixed(1)}`;
     }
 
-    function queueReload() {
+    function queueReload(tileIndex = null) {
         updateLabels();
+        if (tileIndex === null) {
+            fullReload = true;
+            pendingTiles.clear();
+        } else if (!fullReload) {
+            pendingTiles.add(tileIndex);
+        }
         clearTimeout(reloadTimer);
-        reloadTimer = setTimeout(() => drawImages(true), 300);
+        reloadTimer = setTimeout(() => {
+            if (fullReload) {
+                drawImages(true);
+                return;
+            }
+            const changed = [...pendingTiles];
+            pendingTiles.clear();
+            changed.forEach(refreshTile);
+        }, 300);
     }
 
     zInput.addEventListener('input', queueReload);
