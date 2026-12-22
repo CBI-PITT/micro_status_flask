@@ -8,6 +8,10 @@
     border: 1px solid #555;
 }
 
+.brightness-layout #tile-viewer {
+    height: max(500px, calc(100vh - 390px));
+}
+
 #tile-viewer.move-mode .openseadragon-canvas {
     cursor: grab !important;
 }

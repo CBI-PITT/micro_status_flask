@@ -21,34 +21,38 @@
 {% else %}
 <p class="small text-muted">{{ data.name }}</p>
 {% endif %}
-<div class="mb-3">
-    <label for="channel" class="form-label">Channel</label>
-    <select id="channel" class="form-select">
-        {% for name in data.channels %}
-        <option value="{{ loop.index0 }}" {% if loop.index0 == 0 %}selected{% endif %}>{{ name }}</option>
-        {% endfor %}
-    </select>
-</div>
-<div class="row g-3 align-items-end mb-3">
-    <div class="col-md-5">
-        <label for="z-plane" class="form-label">Z-plane: <span id="z-value"></span></label>
-        <input id="z-plane" class="form-range" type="range" min="0" max="{{ data.z_count - 1 }}" value="{{ data.z_count // 2 }}">
+<div class="row g-4 mb-3 brightness-layout">
+    <div class="col-lg-2">
+        <div class="mb-3">
+            <label for="channel" class="form-label">Channel</label>
+            <select id="channel" class="form-select">
+                {% for name in data.channels %}
+                <option value="{{ loop.index0 }}" {% if loop.index0 == 0 %}selected{% endif %}>{{ name }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="mb-3">
+            <label class="form-label" for="contrast-low">Contrast: <span id="contrast-value"></span></label>
+            <div class="contrast-slider">
+                <input id="contrast-low" type="range" aria-label="Lower contrast limit">
+                <input id="contrast-high" type="range" aria-label="Upper contrast limit">
+            </div>
+        </div>
+        <div class="d-flex gap-2 mb-3">
+            <button type="button" id="zoom-in" class="btn btn-outline-secondary" aria-label="Zoom in">+</button>
+            <button type="button" id="zoom-out" class="btn btn-outline-secondary" aria-label="Zoom out">−</button>
+        </div>
+        <p class="small text-muted mb-0">{{ data.rows }} rows × {{ data.cols }} columns · L and R badges mark the acquisition arm recorded in each tile's _meta.txt file. + brightens and − darkens the tile ×1.1 per click (hold Shift for ×1.61). Scroll to zoom.</p>
     </div>
-    <div class="col-md-5">
-        <label class="form-label" for="contrast-low">Contrast: <span id="contrast-value"></span></label>
-        <div class="contrast-slider">
-            <input id="contrast-low" type="range" aria-label="Lower contrast limit">
-            <input id="contrast-high" type="range" aria-label="Upper contrast limit">
+    <div class="col-lg-10">
+        <div id="viewer-status" role="status" aria-live="polite" class="mb-2"></div>
+        <div id="tile-viewer" aria-label="MesoSPIM lighting adjustment viewer"></div>
+        <div class="mt-3">
+            <label for="z-plane" class="form-label">Z-plane: <span id="z-value"></span></label>
+            <input id="z-plane" class="form-range" type="range" min="0" max="{{ data.z_count - 1 }}" value="{{ data.z_count // 2 }}">
         </div>
     </div>
-    <div class="col-md-2">
-        <button type="button" id="zoom-in" class="btn btn-outline-secondary" aria-label="Zoom in">+</button>
-        <button type="button" id="zoom-out" class="btn btn-outline-secondary" aria-label="Zoom out">−</button>
-    </div>
 </div>
-<p class="small mb-2">{{ data.rows }} rows × {{ data.cols }} columns · L and R badges mark the acquisition arm recorded in each tile's _meta.txt file. + brightens and − darkens the tile ×1.1 per click (hold Shift for ×1.61). Scroll to zoom.</p>
-<div id="viewer-status" role="status" aria-live="polite" class="mb-2"></div>
-<div id="tile-viewer" aria-label="MesoSPIM lighting adjustment viewer"></div>
 <script id="brightness-config" type="application/json">{{ {
     'data': data,
     'image_root': url_for('brightness_view', dataset_id=dataset.id) ~ '/tiles/' ~ acquisition,
