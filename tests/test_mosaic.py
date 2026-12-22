@@ -1,9 +1,13 @@
 import json
 import re
 import shutil
+import struct
 import sys
+import zlib
+from concurrent.futures import Future, ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
@@ -164,6 +168,108 @@ def test_render_coarse_first_and_select_z_and_contrast(dataset):
         mosaic.render_patch(group, 0, 0, 0, 0, 10, 0, 200)
 
 
+@pytest.mark.parametrize(('dtype', 'wire_dtype'), [('>i2', '<i2'), ('>f2', '<f4'), ('<f4', '<f4')])
+def test_raw_patch_preserves_signed_and_float_samples(dtype, wire_dtype):
+    pixels = np.array([[-123, 300], [10, -20]], dtype=dtype)[:, ::-1]
+    raw = mosaic._encode_patch(pixels, None, None, 1.0, raw=True)
+    assert struct.unpack_from('<HH4s', raw) == (2, 2, wire_dtype.encode() + b'\0')
+    np.testing.assert_array_equal(np.frombuffer(raw, dtype=wire_dtype, offset=8).reshape(2, 2),
+                                  pixels)
+
+
+@pytest.mark.parametrize('zarr_format', [2, 3])
+def test_preview_limit_counts_all_chunks_intersecting_the_plane(zarr_format):
+    array = {'shape': [64, 4096, 4096]}
+    chunks = [1, 256, 256]
+    if zarr_format == 2:
+        array['chunks'] = chunks
+    else:
+        array['chunk_grid'] = {'name': 'regular', 'configuration': {'chunk_shape': chunks}}
+    # Exactly 32 MiB for a uint16 plane and twice that if each chunk is two planes deep.
+    assert mosaic._small_xy_read(array, zarr_format, np.dtype('uint16'))
+    chunks[0] = 2
+    assert not mosaic._small_xy_read(array, zarr_format, np.dtype('uint16'))
+
+
+@pytest.mark.parametrize('first_level', [0, 1])
+def test_preview_can_load_while_another_plane_is_decoded(dataset, monkeypatch, first_level):
+    group, _ = mosaic.load_group(dataset, 0)
+    first_started, preview_started = Event(), Event()
+    release = Event()
+    open_array = zarr.open_array
+    first_path = group['channels'][0]['tiles'][0]['path']
+
+    def blocking_open(path, **kwargs):
+        started = first_started if Path(path).parent == first_path else preview_started
+        started.set()
+        assert release.wait(5)
+        return open_array(path, **kwargs)
+
+    monkeypatch.setattr(zarr, 'open_array', blocking_open)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            first = pool.submit(mosaic.render_patch, group, 0, first_level, 0, 0, 0, 0, 255)
+            assert first_started.wait(5)
+            preview = pool.submit(mosaic.render_patch, group, 1, 0, 0, 0, 0, 0, 255)
+            assert preview_started.wait(5)
+            limits = [mosaic.IMAGE_READS]
+            if first_level == 1:
+                limits.append(mosaic.HEAVY_IMAGE_READS)
+            for limit in limits:
+                if limit.acquire(blocking=False):
+                    limit.release()
+                    pytest.fail('A saturated read limit allowed another read')
+        finally:
+            release.set()
+        assert Image.open(BytesIO(first.result())).getpixel((0, 0)) == 100
+        assert Image.open(BytesIO(preview.result())).getpixel((0, 0)) == 200
+
+
+@pytest.mark.parametrize('read_fails', [False, True])
+def test_concurrent_patches_share_a_plane_decode(dataset, monkeypatch, read_fails):
+    group, _ = mosaic.load_group(dataset, 0)
+    monkeypatch.setattr(mosaic, 'TILE_SIZE', 4)
+    entered, joined, release = Event(), Event(), Event()
+    open_array = zarr.open_array
+    opened = []
+
+    class ObservedFuture(Future):
+        def result(self, timeout=None):
+            joined.set()
+            return super().result(timeout)
+
+    def blocking_open(path, **kwargs):
+        opened.append(path)
+        entered.set()
+        assert release.wait(5)
+        if read_fails and len(opened) == 1:
+            raise OSError('temporary read failure')
+        return open_array(path, **kwargs)
+
+    monkeypatch.setattr(mosaic, 'Future', ObservedFuture)
+    monkeypatch.setattr(zarr, 'open_array', blocking_open)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            first = pool.submit(mosaic.render_patch, group, 0, 0, 0, 0, 0, 0, 255)
+            assert entered.wait(5)
+            second = pool.submit(mosaic.render_patch, group, 0, 0, 1, 0, 0, 0, 255, gain=2)
+            assert joined.wait(5)
+        finally:
+            release.set()
+        assert len(opened) == 1
+        if read_fails:
+            for request in (first, second):
+                with pytest.raises(OSError, match='temporary read failure'):
+                    request.result()
+            retry = mosaic.render_patch(group, 0, 0, 1, 0, 0, 0, 255, gain=2)
+            assert Image.open(BytesIO(retry)).getpixel((0, 0)) == 200
+            assert len(opened) == 2
+        else:
+            assert Image.open(BytesIO(first.result())).getpixel((0, 0)) == 100
+            assert Image.open(BytesIO(second.result())).getpixel((0, 0)) == 200
+            assert len(opened) == 1
+
+
 def test_manifest_is_only_reused_for_matching_acquisition(dataset):
     group, _ = mosaic.load_group(dataset, 0)
     mosaic.save_positions(dataset, group, group['stage_positions'])
@@ -319,6 +425,17 @@ def test_viewer_routes_and_authenticated_save(dataset, monkeypatch):
     assert original == int(100 * 255 / 200)
     brightness_url = '/datasets/1/brightness/tiles/0/0/0/0/0/0.png?z=0&lo=0&hi=200'
     assert Image.open(BytesIO(client.get(brightness_url).data)).getpixel((0, 0)) == flipped
+    for raw_url in (
+        '/datasets/1/mosaic/tiles/0/0/0/0/0.png?z=0&format=raw',
+        '/datasets/1/brightness/tiles/0/0/0/0/0/0.png?z=0&format=raw',
+    ):
+        response = client.get(raw_url)
+        assert response.mimetype == 'application/octet-stream'
+        assert response.headers['Content-Encoding'] == 'deflate'
+        raw = zlib.decompress(response.data)
+        assert struct.unpack_from('<HH4s', raw) == (8, 8, b'<u2\0')
+        pixels = np.frombuffer(raw, dtype='<u2', offset=8).reshape(8, 8)
+        np.testing.assert_array_equal(pixels[:, 0], np.arange(107, 99, -1))
 
 
 def test_http_save_with_remember_cookie_and_no_session_csrf(dataset, monkeypatch):
@@ -450,6 +567,9 @@ def test_per_channel_positions_and_orthogonal_sampling(dataset):
     assert Image.open(BytesIO(mosaic.render_patch(
         group, 0, 1, 0, 0, 0, 0, 200,
         positions_by_channel=positions))).getpixel((0, 0)) == 0
+    assert mosaic.render_patch(group, 0, 1, 0, 0, 0, None, None,
+                               positions_by_channel=positions, raw=True) == struct.pack(
+                                   '<HH4s', 16, 16, b'')
 
     source = group['channels'][1]['tiles'][0]['path'] / '0'
     array = zarr.open_array(str(source), mode='r+')
@@ -461,6 +581,10 @@ def test_per_channel_positions_and_orthogonal_sampling(dataset):
                                         0, 0, 0, 255)
     assert Image.open(BytesIO(yz)).getpixel((1, 4)) == 85  # local z=4, y=1, x=3
     assert Image.open(BytesIO(xz)).getpixel((3, 4)) == 87  # local z=4, y=2, x=3
+    yz_raw = mosaic.render_orthogonal_patch(group, positions, 'yz', 3, 1, 0, 1,
+                                            0, 0, None, None, raw=True)
+    assert struct.unpack_from('<HH4s', yz_raw) == (16, 5, b'<u2\0')
+    assert np.frombuffer(yz_raw, dtype='<u2', offset=8).reshape(5, 16)[4, 1] == 85
     flipped = mosaic.render_orthogonal_patch(group, positions, 'yz', 3, 1, 0, 1,
                                              0, 0, 0, 255, flip_x=True, flip_y=True)
     assert Image.open(BytesIO(flipped)).getpixel((1, 4)) == 120  # z=4, y=14, x=12

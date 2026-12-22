@@ -106,5 +106,6 @@
     'csrf_token': csrf_token
 }|tojson }}</script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/openseadragon/4.1.1/openseadragon.min.js"></script>
+<script defer src="{{ url_for('static', filename='pyramid_tiles.js') }}"></script>
 <script defer src="{{ url_for('static', filename='mosaic.js') }}"></script>
 {% endblock %}

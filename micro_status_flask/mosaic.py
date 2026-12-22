@@ -9,20 +9,27 @@ import json
 import math
 import os
 import re
+import struct
 import tempfile
 import time
+from concurrent.futures import Future
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from statistics import median
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 
 import settings
 
 TILE_SIZE = 512
 TILE_NAME = re.compile(r"(?:^|_)Tile(\d+)(?:_|\.)", re.IGNORECASE)
 CHANNEL_NAME = re.compile(r"(?:^|_)Ch([A-Za-z0-9]+)(?:_|\.)", re.IGNORECASE)
-IMAGE_READS = BoundedSemaphore(1)
+PREVIEW_DECODE_LIMIT = 32 * 1024 ** 2
+IMAGE_READS = BoundedSemaphore(2)
+HEAVY_IMAGE_READS = BoundedSemaphore(1)
+_pending_planes = {}
+_pending_planes_lock = Lock()
 GAIN_MIN = 0.01
 GAIN_MAX = 100.0
 
@@ -111,6 +118,27 @@ def _round(value):
     return int(math.copysign(math.floor(abs(value) + 0.5), value))
 
 
+def _small_xy_read(array, zarr_format, dtype):
+    """Check the decoded size of all storage chunks touched by a full XY plane."""
+    if zarr_format == 2:
+        chunks = array.get('chunks')
+    else:
+        grid = array.get('chunk_grid')
+        if not isinstance(grid, dict) or grid.get('name') != 'regular':
+            return False
+        # For sharded arrays the grid describes whole shards. Count them at
+        # their full decoded size so they cannot be mistaken for small reads.
+        configuration = grid.get('configuration')
+        chunks = configuration.get('chunk_shape') if isinstance(configuration, dict) else None
+    shape = array['shape']
+    if (not isinstance(chunks, list) or len(chunks) != len(shape)
+            or any(type(size) is not int or size < 1 for size in chunks)):
+        return False
+    rows = (shape[-2] + chunks[-2] - 1) // chunks[-2]
+    cols = (shape[-1] + chunks[-1] - 1) // chunks[-1]
+    return rows * cols * math.prod(chunks) * dtype.itemsize <= PREVIEW_DECODE_LIMIT
+
+
 def _metadata(path):
     import numpy as np
 
@@ -162,12 +190,15 @@ def _metadata(path):
                 raise MosaicError(f'{path.name}: invalid voxel scale')
             if any(not math.isfinite(float(v)) for v in translation):
                 raise MosaicError(f'{path.name}: invalid stage translation')
-            levels.append({'path': name, 'shape': array['shape'],
+            shape = array['shape']
+            if len(shape) != len(axes) or any(type(size) is not int or size < 1 for size in shape):
+                raise MosaicError(f'{path.name}: invalid pyramid shape')
+            levels.append({'path': name, 'shape': shape,
+                           'preview_read': bool(levels) and _small_xy_read(
+                               array, zarr_format, level_dtype),
                            'scale': [float(v) for v in scale[-3:]],
                            'translation': [float(v) for v in translation[-3:]]})
-        if not levels or any(len(level['shape']) != len(axes) or
-                             any(type(size) is not int or size < 1 for size in level['shape'])
-                             for level in levels):
+        if not levels:
             raise MosaicError(f'{path.name}: invalid pyramid shape')
         if dtype.kind not in 'iuf' or dtype.itemsize > 4:
             raise MosaicError(f'{path.name}: unsupported pixel type {dtype}')
@@ -411,6 +442,13 @@ def load_group(root, acquisition):
     return group, manifest
 
 
+@contextmanager
+def _image_read_slot(preview):
+    # A queued expensive read must leave the shared slot available for previews.
+    with (nullcontext() if preview else HEAVY_IMAGE_READS), IMAGE_READS:
+        yield
+
+
 def _contrast(tiles):
     """Estimate a useful common starting window from coarse, nonzero pixels."""
     import numpy as np
@@ -420,9 +458,10 @@ def _contrast(tiles):
     samples = []
     for tile in tiles[:4]:
         level = tile['levels'][-1]
-        array = zarr.open_array(str(tile['path'] / level['path']), mode='r')
         z = level['shape'][-3] // 2
-        plane = np.asarray(array[(0,) * (len(tile['axes']) - 3) + (z, slice(None), slice(None))])
+        with _image_read_slot(level['preview_read']):
+            array = zarr.open_array(str(tile['path'] / level['path']), mode='r')
+            plane = np.asarray(array[(0,) * (array.ndim - 3) + (z, slice(None), slice(None))])
         sample = plane[::4, ::4].ravel()
         samples.append(sample[np.isfinite(sample) & (sample != 0)])
     nonzero = np.concatenate(samples) if samples else np.array([])
@@ -572,21 +611,76 @@ def save_gains(root, group, channels):
 
 
 @lru_cache(maxsize=4)
-def _image_plane(path, level, z):
+def _image_plane(path, level, z, preview):
     import numpy as np
     import zarr
 
-    array = zarr.open_array(str(Path(path) / level), mode='r')
-    ndim = array.ndim
-    return np.asarray(array[(0,) * (ndim - 3) + (z, slice(None), slice(None))])
+    with _image_read_slot(preview):
+        array = zarr.open_array(str(path / level), mode='r')
+        return np.asarray(array[(0,) * (array.ndim - 3) + (z, slice(None), slice(None))])
+
+
+def _shared_image_plane(path, level, z):
+    # lru_cache alone allows simultaneous misses to decode the same plane.
+    key = (path, level['path'], z, level['preview_read'])
+    with _pending_planes_lock:
+        pending = _pending_planes.get(key)
+        first_request = pending is None
+        if first_request:
+            pending = Future()
+            _pending_planes[key] = pending
+    if not first_request:
+        return pending.result()
+
+    try:
+        plane = _image_plane(*key)
+    except BaseException as exc:
+        pending.set_exception(exc)
+        raise
+    else:
+        pending.set_result(plane)
+        return plane
+    finally:
+        with _pending_planes_lock:
+            del _pending_planes[key]
+
+
+def _encode_patch(pixels, low, high, gain, raw):
+    import numpy as np
+    from PIL import Image
+
+    if raw:
+        # Width, height and NumPy dtype precede the little-endian, row-major samples.
+        dtype = pixels.dtype.newbyteorder('<')
+        if dtype == np.dtype('<f2'):
+            dtype = np.dtype('<f4')
+        height, width = pixels.shape
+        header = struct.pack('<HH4s', width, height, dtype.str.encode('ascii'))
+        return header + pixels.astype(dtype, copy=False).tobytes()
+
+    pixels = np.nan_to_num(pixels, nan=low, posinf=high, neginf=low)
+    pixels = (np.clip((pixels.astype('float32') * gain - low) * (255 / (high - low)), 0, 255)
+              .astype('uint8'))
+    output = BytesIO()
+    Image.fromarray(pixels, mode='L').save(output, format='PNG')
+    return output.getvalue()
+
+
+def _validate_contrast(dtype, low, high):
+    import numpy as np
+
+    if not all(math.isfinite(v) for v in (low, high)) or high <= low:
+        raise MosaicError('Invalid contrast limits.')
+    dtype = np.dtype(dtype)
+    if dtype.kind in 'iu':
+        limits = np.iinfo(dtype)
+        if low < limits.min or high > limits.max:
+            raise MosaicError('Contrast limits out of pixel range.')
 
 
 def render_patch(group, tile_index, level_index, col, row, base_z, low, high,
                  channel_index=0, gain=1.0, flip_x=False, flip_y=False,
-                 positions_by_channel=None):
-    import numpy as np
-    from PIL import Image
-
+                 positions_by_channel=None, *, raw=False):
     channels = group['channels']
     if not 0 <= channel_index < len(channels):
         raise MosaicError('Channel index out of range.')
@@ -613,16 +707,12 @@ def render_patch(group, tile_index, level_index, col, row, base_z, low, high,
     if (positions_by_channel is None and not 0 <= base_z < z_count
             or x >= width or y >= height):
         raise MosaicError('Z-plane or image patch out of range.')
-    if not all(math.isfinite(v) for v in (low, high)) or high <= low:
-        raise MosaicError('Invalid contrast limits.')
+    if not raw:
+        _validate_contrast(tile['dtype'], low, high)
     if not math.isfinite(gain) or not GAIN_MIN <= gain <= GAIN_MAX:
         raise MosaicError('Invalid brightness gain.')
     if type(flip_x) is not bool or type(flip_y) is not bool:
         raise MosaicError('Tile flips must be booleans.')
-    dtype = np.dtype(tile['dtype'])
-    limits = np.iinfo(dtype) if dtype.kind in 'iu' else None
-    if limits and (low < limits.min or high > limits.max):
-        raise MosaicError('Contrast limits out of pixel range.')
     if positions_by_channel is None:
         physical_z = reference['translation'][0] + base_z * reference['scale'][0]
     else:
@@ -631,37 +721,35 @@ def render_patch(group, tile_index, level_index, col, row, base_z, low, high,
         physical_z = (base_level['translation'][0] +
                       (base_z - position[0]) * base_level['scale'][0])
     z = _round((physical_z - level['translation'][0]) / level['scale'][0])
+    patch_height, patch_width = min(TILE_SIZE, height - y), min(TILE_SIZE, width - x)
     if z < 0 or z >= level['shape'][-3]:
-        pixels = np.zeros((min(TILE_SIZE, height - y), min(TILE_SIZE, width - x)), dtype='uint8')
-    else:
-        patch_height, patch_width = min(TILE_SIZE, height - y), min(TILE_SIZE, width - x)
-        read_y = height - y - patch_height if flip_y else y
-        read_x = width - x - patch_width if flip_x else x
-        # Zarr can decompress a much larger source chunk for a small patch.
-        # Bound simultaneous reads of the high-resolution MesoSPIM chunks.
-        with IMAGE_READS:
-            pixels = _image_plane(str(tile['path']), level['path'], z)[
-                read_y:read_y + patch_height, read_x:read_x + patch_width
-            ]
-        if flip_y:
-            pixels = pixels[::-1, :]
-        if flip_x:
-            pixels = pixels[:, ::-1]
-        pixels = np.nan_to_num(pixels, nan=low, posinf=high, neginf=low)
-        pixels = (np.clip((pixels.astype('float32') * gain - low) * (255 / (high - low)), 0, 255)
-                  .astype('uint8'))
-    output = BytesIO()
-    Image.fromarray(pixels, mode='L').save(output, format='PNG')
-    return output.getvalue()
+        if raw:
+            # An empty dtype marks a tile outside the section, always drawn black.
+            return struct.pack('<HH4s', patch_width, patch_height, b'')
+        from PIL import Image
+
+        output = BytesIO()
+        Image.new('L', (patch_width, patch_height)).save(output, format='PNG')
+        return output.getvalue()
+
+    read_y = height - y - patch_height if flip_y else y
+    read_x = width - x - patch_width if flip_x else x
+    pixels = _shared_image_plane(tile['path'], level, z)[
+        read_y:read_y + patch_height, read_x:read_x + patch_width
+    ]
+    if flip_y:
+        pixels = pixels[::-1, :]
+    if flip_x:
+        pixels = pixels[:, ::-1]
+    return _encode_patch(pixels, low, high, gain, raw)
 
 
 def render_orthogonal_patch(group, positions_by_channel, plane, slice_index,
                             channel_index, tile_index, level_index, col, row,
-                            low, high, flip_x=False, flip_y=False):
+                            low, high, flip_x=False, flip_y=False, *, raw=False):
     """Read a bounded YZ/XZ slab and rasterize its Z axis at physical aspect."""
     import numpy as np
     import zarr
-    from PIL import Image
 
     if plane not in ('yz', 'xz') or not 0 <= channel_index < len(group['channels']):
         raise MosaicError('Invalid plane or channel.')
@@ -671,14 +759,10 @@ def render_orthogonal_patch(group, positions_by_channel, plane, slice_index,
     tile = tiles[tile_index]
     if not 0 <= level_index < len(tile['levels']) or col < 0 or row < 0:
         raise MosaicError('Pyramid level or image patch out of range.')
-    if not all(math.isfinite(v) for v in (low, high)) or high <= low:
-        raise MosaicError('Invalid contrast limits.')
+    if not raw:
+        _validate_contrast(tile['dtype'], low, high)
     if type(flip_x) is not bool or type(flip_y) is not bool:
         raise MosaicError('Tile flips must be booleans.')
-    dtype = np.dtype(tile['dtype'])
-    limits = np.iinfo(dtype) if dtype.kind in 'iu' else None
-    if limits and (low < limits.min or high > limits.max):
-        raise MosaicError('Contrast limits out of pixel range.')
     level = tile['levels'][-1 - level_index]
     shape = level['shape'][-3:]
     base = tile['levels'][0]['shape'][-3:]
@@ -707,19 +791,14 @@ def render_orthogonal_patch(group, positions_by_channel, plane, slice_index,
         (np.arange(top, top + output_height) + .5) / ratio).astype(int))
     h_min, h_max = int(horizontal.min()), int(horizontal.max())
     z_min, z_max = int(zs.min()), int(zs.max())
-    array = zarr.open_array(str(tile['path'] / level['path']), mode='r')
     prefix = (0,) * (len(tile['axes']) - 3)
     selection = (slice(z_min, z_max + 1), slice(h_min, h_max + 1), fixed) if plane == 'yz' else (
         slice(z_min, z_max + 1), fixed, slice(h_min, h_max + 1))
-    with IMAGE_READS:
+    with _image_read_slot(preview=False):
+        array = zarr.open_array(str(tile['path'] / level['path']), mode='r')
         slab = np.asarray(array[prefix + selection])
     pixels = slab[np.ix_(zs - z_min, horizontal - h_min)]
-    pixels = np.nan_to_num(pixels, nan=low, posinf=high, neginf=low)
-    pixels = np.clip((pixels.astype('float32') - low) * (255 / (high - low)), 0, 255
-                     ).astype('uint8')
-    output = BytesIO()
-    Image.fromarray(pixels, mode='L').save(output, format='PNG')
-    return output.getvalue()
+    return _encode_patch(pixels, low, high, 1.0, raw)
 
 
 def save_positions(root, group, positions, flip_x=None, flip_y=None,

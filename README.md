@@ -247,10 +247,16 @@ booleans (both default to `false` for older manifests). `row_direction` and
 absent, to place tiles on an automatic grid; they do not flip tile pixels and
 are omitted from manifests written by this alignment viewer.
 
-The image routes serve on-demand PNG patches and cache a few decoded planes.
-The largest level-0 chunks in the supplied example expand to roughly 550 MiB;
-image reads are serialized to keep concurrent zoom requests from multiplying
-that memory usage.
+The lighting and alignment viewers load coarse pyramid levels first and fetch
+finer patches as needed. Both allow four patch requests in flight. The browser
+caches source pixels and applies contrast and lighting gains when drawing, so
+changing those controls does not fetch the patches again.
+The server allows two Zarr reads at a time, with at most one expensive read.
+Only coarse XY planes with an estimated decoded chunk footprint of 32 MiB or
+less qualify as small reads. Full-resolution and orthogonal reads use the
+expensive slot; the largest level-0 chunks in the supplied example expand to
+roughly 550 MiB. Concurrent patch requests for the same XY plane share one
+decode, and recently decoded planes are cached.
 
 ## Virtual stitched tiles in Neuroglancer
 

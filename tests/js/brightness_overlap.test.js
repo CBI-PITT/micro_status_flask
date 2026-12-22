@@ -6,6 +6,7 @@ const vm = require('node:vm');
 
 const scriptPath = path.resolve(__dirname, '../../micro_status_flask/static/brightness.js');
 const source = fs.readFileSync(scriptPath, 'utf8');
+const pyramidSource = fs.readFileSync(path.join(path.dirname(scriptPath), 'pyramid_tiles.js'), 'utf8');
 
 function createElement(tagName = 'div') {
     const listeners = {};
@@ -31,7 +32,7 @@ function createElement(tagName = 'div') {
     };
 }
 
-function loadBrightness() {
+function loadBrightness(fetch) {
     const elements = new Map();
     const ids = [
         'viewer-status', 'z-plane', 'z-value', 'contrast-low', 'contrast-high',
@@ -69,7 +70,7 @@ function loadBrightness() {
     const items = [];
     const overlays = [];
     const worldItems = [];
-    const removedItems = [];
+    let redraws = 0;
 
     class Point {
         constructor(x, y) {
@@ -95,9 +96,6 @@ function loadBrightness() {
         world: {
             removeAll() {
                 worldItems.length = 0;
-            },
-            getIndexOfItem(item) {
-                return worldItems.indexOf(item);
             }
         },
         clearOverlays() {
@@ -107,6 +105,7 @@ function loadBrightness() {
             overlays.push(options.element);
         },
         addHandler() {},
+        forceRedraw() { redraws++; },
         viewport: {
             getBounds() {
                 return { x: 0, y: 0, width: 1, height: 1 };
@@ -122,16 +121,7 @@ function loadBrightness() {
         addTiledImage(options) {
             additions.push(options);
             const item = createItem();
-            if (options.replace) {
-                if (!(options.index > -1 && options.index < worldItems.length)) {
-                    throw new Error('Invalid replace index');
-                }
-                removedItems.push(worldItems[options.index]);
-                worldItems.splice(options.index, 1, item);
-            } else {
-                const index = options.index === undefined ? worldItems.length : options.index;
-                worldItems.splice(index, 0, item);
-            }
+            worldItems.push(item);
             items.push(item);
             options.success({ item });
         }
@@ -140,6 +130,7 @@ function loadBrightness() {
     function OpenSeadragon() {
         return viewer;
     }
+    OpenSeadragon.supportsCanvas = true;
     OpenSeadragon.Point = Point;
     OpenSeadragon.TileSource = class TileSource {};
     OpenSeadragon.Placement = { CENTER: 0 };
@@ -149,6 +140,8 @@ function loadBrightness() {
         Math,
         Number,
         JSON,
+        AbortController,
+        fetch,
         setTimeout(fn) {
             fn();
             return 1;
@@ -156,15 +149,24 @@ function loadBrightness() {
         clearTimeout() {},
         document: {
             getElementById: id => elements.get(id) || null,
-            createElement: tag => createElement(tag)
+            createElement: tag => {
+                if (tag !== 'canvas') return createElement(tag);
+                return { getContext: () => ({
+                    createImageData: (width, height) => ({
+                        width, height, data: new Uint8ClampedArray(width * height * 4)
+                    }),
+                    putImageData(imageData) { this.rgba = Array.from(imageData.data); }
+                }) };
+            }
         },
         OpenSeadragon,
         addEventListener() {}
     };
     context.window = context;
 
+    vm.runInNewContext(pyramidSource, context);
     vm.runInNewContext(source, context);
-    return { additions, items, overlays, worldItems, removedItems, elements };
+    return { additions, items, overlays, worldItems, elements, redraws: () => redraws };
 }
 
 function clickBrighter(element, shiftKey = false) {
@@ -198,30 +200,63 @@ test('brightness tiles use maximum intensity compositing in overlaps', () => {
     assertMaximumIntensity(additions, items);
 });
 
-test('brightness redraw keeps maximum intensity compositing', () => {
+test('changing Z replaces the sources and preserves maximum intensity compositing', () => {
     const { additions, items, elements } = loadBrightness();
+    const original = additions[0].tileSource;
     additions.length = 0;
     items.length = 0;
-    elements.get('contrast-low').value = '10';
-    elements.get('contrast-low').dispatch('input');
+    elements.get('z-plane').value = '3';
+    elements.get('z-plane').dispatch('input');
     assert.equal(additions.length, 2);
     assertMaximumIntensity(additions, items);
+    assert.match(original.getTileUrl(0, 0, 0), /&z=2&/);
+    assert.match(additions[0].tileSource.getTileUrl(0, 0, 0), /&z=3&/);
 });
 
-test('brightness gain click reloads only the adjusted tile', () => {
-    const { additions, items, overlays, worldItems, removedItems } = loadBrightness();
-    const tile1Item = worldItems[1];
-    additions.length = 0;
-    items.length = 0;
+test('brightness contrast and gain recolor cached 16-bit pixels without tile requests', async () => {
+    const buffer = new ArrayBuffer(12);
+    const data = new DataView(buffer);
+    data.setUint16(0, 2, true);
+    data.setUint16(2, 1, true);
+    for (const [index, character] of Array.from('<u2').entries()) {
+        data.setUint8(4 + index, character.charCodeAt(0));
+    }
+    data.setUint16(8, 300, true);
+    data.setUint16(10, 350, true);
+    const requested = [];
+    const { additions, items, overlays, worldItems, elements, redraws } = loadBrightness(async url => {
+        requested.push(url);
+        return new Response(buffer, { headers: { 'Content-Type': 'application/octet-stream' } });
+    });
+    const original = worldItems.slice();
+    const caches = await Promise.all(additions.map(async ({ tileSource }) => {
+        const url = tileSource.getTileUrl(0, 0, 0);
+        const cache = {};
+        await tileSource.downloadTileStart({
+            src: url, userData: {},
+            finish(samples) {
+                assert.ok(samples);
+                tileSource.createTileCache(cache, samples);
+            }
+        });
+        return cache;
+    }));
+    const rendered = index => additions[index].tileSource.getTileCacheDataAsContext2D(caches[index]).rgba;
+    assert.deepEqual(rendered(0), [255, 255, 255, 255, 255, 255, 255, 255]);
+    elements.get('contrast-high').value = '400';
+    elements.get('contrast-high').dispatch('input');
+    assert.deepEqual(rendered(0), [191, 191, 191, 255, 223, 223, 223, 255]);
     clickBrighter(overlays[0]);
-    assert.equal(additions.length, 1);
-    const options = additions[0];
-    assert.equal(options.replace, true);
-    assert.equal(options.index, 0);
-    const url = options.tileSource.getTileUrl(0, 0, 0);
-    assert.match(url, /\/tiles\/0\/0\/0\/0\/0\/0\.png\?/);
-    assert.match(url, /gain=1\.1/);
-    assert.equal(removedItems.length, 1);
-    assert.equal(worldItems[1], tile1Item);
+    assert.deepEqual(rendered(0), [210, 210, 210, 255, 245, 245, 245, 255]);
+    assert.deepEqual(rendered(1), [191, 191, 191, 255, 223, 223, 223, 255]);
+    assert.equal(redraws(), 2);
+    assert.equal(additions.length, 2);
+    assert.equal(requested.length, 2);
+    assert.deepEqual(worldItems, original);
+    for (const [index, { tileSource }] of additions.entries()) {
+        assert.equal(tileSource.getTileUrl(0, 0, 0), requested[index]);
+        assert.match(requested[index], /\?format=raw&z=2&/);
+        assert.doesNotMatch(requested[index], /[?&](lo|hi|gain)=/);
+    }
     assertMaximumIntensity(additions, items);
 });

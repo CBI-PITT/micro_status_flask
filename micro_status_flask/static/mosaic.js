@@ -30,14 +30,14 @@
     lowInput.value = bounds.low;
     highInput.value = bounds.high;
 
-    if (!window.OpenSeadragon) {
+    if (!window.OpenSeadragon?.supportsCanvas || !window.createPyramidTileSource) {
         status.textContent = 'The zoomable image viewer could not be loaded.';
         return;
     }
 
     const viewer = OpenSeadragon({
-        id: 'tile-viewer', showNavigationControl: false, imageLoaderLimit: 2,
-        maxImageCacheCount: 120, immediateRender: true, blendTime: 0.1,
+        id: 'tile-viewer', showNavigationControl: false, imageLoaderLimit: 4,
+        maxImageCacheCount: 120, immediateRender: false, blendTime: 0.1,
         visibilityRatio: 0.1
     });
     window.__mosaicDebugViewer = viewer;
@@ -169,23 +169,13 @@
     }
 
     function sourceFor(i) {
-        const levels = levelsFor(i);
-        const source = new OpenSeadragon.TileSource({
-            width: levels.at(-1).width, height: levels.at(-1).height,
-            tileSize: data.tile_size, minLevel: 0, maxLevel: levels.length - 1
-        });
-        source.getLevelScale = level => levels[level].width / levels.at(-1).width;
-        source.getNumTiles = level => new OpenSeadragon.Point(
-            Math.ceil(levels[level].width / data.tile_size),
-            Math.ceil(levels[level].height / data.tile_size)
-        );
-        source.getTileUrl = (level, x, y) => `${config.image_root}/${i}/${level}/${x}/${y}.png` +
-            `?plane=${plane}&section=${zInput.value}&channel=${channelIndex}` +
-            `&lo=${lowInput.value}&hi=${highInput.value}` +
+        const [z, y, x] = positions()[i];
+        const query = `?format=raw&plane=${plane}&section=${zInput.value}&channel=${channelIndex}` +
             `&flip_x=${Number(flipX)}&flip_y=${Number(flipY)}` +
-            `&p_z=${positions()[i][0]}&p_y=${positions()[i][1]}&p_x=${positions()[i][2]}` +
+            `&p_z=${z}&p_y=${y}&p_x=${x}` +
             (config.copy ? `&copy=${encodeURIComponent(config.copy)}` : '');
-        return source;
+        const getUrl = (level, col, row) => `${config.image_root}/${i}/${level}/${col}/${row}.png${query}`;
+        return createPyramidTileSource(levelsFor(i), data.tile_size, getUrl, lowInput, highInput);
     }
 
     function applyOverlapMode(image) {
@@ -205,6 +195,7 @@
     }
 
     function drawImages(preserveView = false) {
+        clearTimeout(reloadTimer);
         drag = null;
         const viewportBounds = preserveView && viewer.viewport ? viewer.viewport.getBounds(true) : null;
         viewer.clearOverlays();
@@ -252,25 +243,25 @@
             `${Number(lowInput.value).toFixed(1)} – ${Number(highInput.value).toFixed(1)}`;
     }
 
-    function queueReload() {
+    zInput.addEventListener('input', () => {
         sectionValues[plane] = Number(zInput.value);
         updateLabels();
         clearTimeout(reloadTimer);
         reloadTimer = setTimeout(() => drawImages(true), 300);
-    }
-
-    zInput.addEventListener('input', queueReload);
+    });
     lowInput.addEventListener('input', () => {
         if (Number(lowInput.value) >= Number(highInput.value)) {
             lowInput.value = Number(highInput.value) - step;
         }
-        queueReload();
+        updateLabels();
+        viewer.forceRedraw();
     });
     highInput.addEventListener('input', () => {
         if (Number(highInput.value) <= Number(lowInput.value)) {
             highInput.value = Number(lowInput.value) + step;
         }
-        queueReload();
+        updateLabels();
+        viewer.forceRedraw();
     });
     viewer.addHandler('viewport-change', showControls);
     viewer.addHandler('tile-load-failed', () => message('An image patch could not be loaded.', true));

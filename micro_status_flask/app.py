@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import zlib
 from datetime import datetime, timedelta
 
 from flask import (Flask, Response, abort, flash, jsonify, redirect,
@@ -459,10 +460,29 @@ def mosaic_view(dataset_id):
                             copy_path=root)
 
 
+def patch_flips(manifest):
+    defaults = manifest or {}
+    flips = [request.args.get(axis, str(int(defaults.get(axis, False))))
+             for axis in ('flip_x', 'flip_y')]
+    if any(value not in ('0', '1') for value in flips):
+        raise MosaicError('Invalid tile flip setting.')
+    return flips[0] == '1', flips[1] == '1'
+
+
+def patch_response(image, raw):
+    headers = {'Cache-Control': 'private, max-age=60'}
+    if raw:
+        headers['Content-Encoding'] = 'deflate'
+        return Response(zlib.compress(image, level=1), mimetype='application/octet-stream',
+                        headers=headers)
+    return Response(image, mimetype='image/png', headers=headers)
+
+
 @app.route('/datasets/<int:dataset_id>/mosaic/tiles/<int:acquisition>/<int:tile_index>/<int:level_index>/<int:col>/<int:row>.png')
 @login_required
 def mosaic_patch(dataset_id, acquisition, tile_index, level_index, col, row):
     dataset = mosaic_dataset(dataset_id)
+    raw = request.args.get('format') == 'raw'
     try:
         root = dataset_directory(dataset, request.args.get('copy'))
         group, manifest = load_group(root, acquisition)
@@ -470,14 +490,8 @@ def mosaic_patch(dataset_id, acquisition, tile_index, level_index, col, row):
                       else request.args['z'])
         plane = request.args.get('plane', 'xy')
         channel_index = int(request.args.get('channel', 0))
-        low = float(request.args['lo'])
-        high = float(request.args['hi'])
-        flip_x = request.args.get('flip_x', str(int(manifest.get('flip_x', False)))
-                                  if manifest else '0')
-        flip_y = request.args.get('flip_y', str(int(manifest.get('flip_y', False)))
-                                  if manifest else '0')
-        if flip_x not in ('0', '1') or flip_y not in ('0', '1'):
-            raise MosaicError('Invalid tile flip setting.')
+        low, high = (None, None) if raw else (float(request.args['lo']), float(request.args['hi']))
+        flip_x, flip_y = patch_flips(manifest)
         positions = channel_positions(group, manifest)
         supplied = [request.args.get(key) for key in ('p_z', 'p_y', 'p_x')]
         if any(value is not None for value in supplied):
@@ -493,17 +507,16 @@ def mosaic_patch(dataset_id, acquisition, tile_index, level_index, col, row):
         if plane == 'xy':
             image = render_patch(group, tile_index, level_index, col, row,
                                  section, low, high, channel_index=channel_index,
-                                 flip_x=flip_x == '1', flip_y=flip_y == '1',
-                                 positions_by_channel=positions)
+                                 flip_x=flip_x, flip_y=flip_y,
+                                 positions_by_channel=positions, raw=raw)
         else:
             image = render_orthogonal_patch(
                 group, positions, plane, section, channel_index, tile_index,
                 level_index, col, row, low, high,
-                flip_x=flip_x == '1', flip_y=flip_y == '1')
+                flip_x=flip_x, flip_y=flip_y, raw=raw)
     except (MosaicError, ValueError, KeyError) as exc:
         abort(400, description=str(exc))
-    return Response(image, mimetype='image/png',
-                    headers={'Cache-Control': 'private, max-age=60'})
+    return patch_response(image, raw)
 
 
 @app.route('/datasets/<int:dataset_id>/mosaic/bigstitcher/<int:acquisition>/xmls')
@@ -612,22 +625,25 @@ def brightness_view(dataset_id):
 @login_required
 def brightness_patch(dataset_id, acquisition, channel_index, tile_index, level_index, col, row):
     dataset = mosaic_dataset(dataset_id)
+    raw = request.args.get('format') == 'raw'
     try:
         root = dataset_directory(dataset, request.args.get('copy'))
         group, manifest = load_group(root, acquisition)
         z = int(request.args['z'])
-        low = float(request.args['lo'])
-        high = float(request.args['hi'])
-        gain = float(request.args.get('gain', 1.0))
+        low, high = (None, None) if raw else (float(request.args['lo']), float(request.args['hi']))
+        gain = 1.0 if raw else float(request.args.get('gain', 1.0))
+        if raw:
+            flip_x, flip_y = patch_flips(manifest)
+        else:
+            defaults = manifest or {}
+            flip_x, flip_y = defaults.get('flip_x', False), defaults.get('flip_y', False)
         image = render_patch(group, tile_index, level_index, col, row, z, low, high,
-                             channel_index=channel_index, gain=gain,
-                             flip_x=manifest.get('flip_x', False) if manifest else False,
-                             flip_y=manifest.get('flip_y', False) if manifest else False,
-                             positions_by_channel=channel_positions(group, manifest))
+                              channel_index=channel_index, gain=gain,
+                              flip_x=flip_x, flip_y=flip_y,
+                              positions_by_channel=channel_positions(group, manifest), raw=raw)
     except (MosaicError, ValueError, KeyError) as exc:
         abort(400, description=str(exc))
-    return Response(image, mimetype='image/png',
-                    headers={'Cache-Control': 'private, max-age=60'})
+    return patch_response(image, raw)
 
 
 @app.route('/datasets/<int:dataset_id>/brightness/<int:acquisition>', methods=['POST'])
