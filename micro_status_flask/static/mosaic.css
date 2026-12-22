@@ -151,6 +151,114 @@
 .tile-gain .multiplier { grid-column: 2; grid-row: 2; font-size: 10px; }
 .tile-gain .brighter { grid-column: 3; grid-row: 2; }
 
+.brightness-workspace {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+}
+
+.brightness-workspace #tile-viewer {
+    position: relative;
+}
+
+#brightness-plots {
+    display: none;
+}
+
+.brightness-workspace.has-plots #brightness-plots {
+    display: block;
+    max-height: max(500px, calc(100vh - 390px));
+    overflow: auto;
+}
+
+@media (min-width: 992px) {
+    .brightness-workspace.has-plots {
+        grid-template-columns: minmax(0, 1fr) minmax(290px, 37%);
+        gap: 0.5rem;
+    }
+}
+
+.brightness-row-overlays {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    overflow: hidden;
+    pointer-events: none;
+}
+
+.brightness-row-button {
+    position: absolute;
+    transform: translate(calc(-100% - 5px), -50%);
+    padding: 3px 5px;
+    border: 1px solid #bddef9;
+    border-radius: 4px;
+    background: #143958;
+    color: white;
+    line-height: 20px;
+    pointer-events: auto;
+}
+
+.brightness-row-button:hover, .brightness-row-button:focus-visible,
+.brightness-row-button[aria-expanded="true"] {
+    background: #0d6efd;
+}
+
+.brightness-line-guide {
+    position: absolute;
+    border-top: 2px dashed #75c5ff;
+    filter: drop-shadow(0 1px 1px #111);
+}
+
+#brightness-plots section {
+    margin-bottom: 0.5rem;
+    padding: 0.6rem;
+    border: 1px solid #485661;
+    border-radius: 4px;
+    background: #19232b;
+    color: #f1f6fa;
+}
+
+#brightness-plots h3, #brightness-plots p {
+    font-size: 0.875rem;
+    margin: 0 0 0.4rem;
+}
+
+#brightness-plots svg {
+    display: block;
+    width: 100%;
+}
+
+.brightness-plot-grid line { stroke: #576674; }
+.brightness-plot-grid text { fill: #f1f6fa; font-size: 14px; }
+.brightness-trace { fill: none; stroke: currentColor; stroke-width: 2; }
+
+.brightness-handle {
+    fill: #19232b;
+    stroke: currentColor;
+    stroke-width: 2;
+    cursor: ns-resize;
+    touch-action: none;
+}
+
+.brightness-handle:hover, .brightness-handle:focus {
+    fill: currentColor;
+}
+
+.brightness-plot-legend, .brightness-plot-tile {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem 0.5rem;
+}
+
+.brightness-plot-tile button {
+    color: var(--trace-color, #f1f6fa);
+    border: 1px solid #576674;
+    border-radius: 4px;
+    background: transparent;
+    font-size: 0.75rem;
+}
+
+.brightness-plot-tile button:disabled { opacity: 0.55; }
+
 .tile-export {
     /* OpenSeadragon positions overlays with inline styles. */
     display: block !important;

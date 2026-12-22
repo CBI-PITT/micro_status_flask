@@ -25,10 +25,10 @@ from dataset_copies import list_trashed_decon, restore_decon
 from decon_rerun import (decon_rerun_roots, decon_source_copy, move_invalid_decon_aside,
                          raw_copy_available, rerun_decon_command, rollback_decon_backup)
 from forms import DatasetForm, EditDatasetForm, RSCMEditDatasetForm
-from mosaic import (MosaicError, brightness_data, channel_positions, dataset_copy_roots,
-                     dataset_directory, list_acquisitions, load_gains, load_group,
-                     render_orthogonal_patch, render_patch, save_gains, save_positions,
-                     view_data)
+from mosaic import (MosaicError, brightness_data, brightness_profile, channel_positions,
+                     dataset_copy_roots, dataset_directory, list_acquisitions, load_gains,
+                     load_group, render_orthogonal_patch, render_patch, save_gains,
+                     save_positions, view_data)
 from models import CLNumber, db, Dataset, PI
 
 app = Flask(__name__)
@@ -607,7 +607,7 @@ def brightness_view(dataset_id):
             raise MosaicError('No MesoSPIM OME-Zarr acquisitions were found.')
         acquisition = request.args.get('acquisition', default=0, type=int)
         group, manifest = load_group(root, acquisition)
-        data = brightness_data(group, manifest, load_gains(root, group))
+        data = brightness_data(group, manifest, load_gains(root, group, include_archived=True))
     except MosaicError as exc:
         flash(str(exc), 'danger')
         return redirect(edit_copy_url(dataset_id, copy))
@@ -644,6 +644,22 @@ def brightness_patch(dataset_id, acquisition, channel_index, tile_index, level_i
     except (MosaicError, ValueError, KeyError) as exc:
         abort(400, description=str(exc))
     return patch_response(image, raw)
+
+
+@app.route('/datasets/<int:dataset_id>/brightness/profiles/<int:acquisition>')
+@login_required
+def brightness_row_profile(dataset_id, acquisition):
+    dataset = mosaic_dataset(dataset_id)
+    try:
+        root = dataset_directory(dataset, request.args.get('copy'))
+        group, manifest = load_group(root, acquisition)
+        channel = int(request.args['channel'])
+        row = int(request.args['row'])
+        z = int(request.args['z'])
+        profiles = brightness_profile(group, manifest, channel, row, z)
+    except (ValueError, KeyError) as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(profiles=profiles)
 
 
 @app.route('/datasets/<int:dataset_id>/brightness/<int:acquisition>', methods=['POST'])

@@ -182,6 +182,59 @@ def test_gains_are_only_reused_for_matching_acquisition(dataset):
     assert mosaic.load_gains(dataset, first) is not None
 
 
+def test_lighting_curves_survive_saving_another_acquisition(dataset):
+    shutil.copytree(dataset / 'scan.ome.zarr', dataset / 'second.ome.zarr')
+    first, _ = mosaic.load_group(dataset, 0)
+    second, _ = mosaic.load_group(dataset, 1)
+    curve = [-8, 0, 10, 25, 15]
+    channels = [{'name': 'Ch488', 'gains': [1.0, 1.1, 1.0, 1.0],
+                 'curves': [None, curve, None, None]},
+                {'name': 'Ch561', 'gains': [1.0] * 4}]
+    mosaic.save_gains(dataset, first, channels)
+    mosaic.save_gains(dataset, second, [
+        {'name': channel['name'], 'gains': [1.0] * 4} for channel in channels
+    ])
+    assert mosaic.load_gains(dataset, first) is None
+    saved = mosaic.load_gains(dataset, first, include_archived=True)
+    assert saved['channels'] == channels
+    view = mosaic.brightness_data(first, None, saved)
+    assert view['curves'] == [[None, curve, None, None], [None] * 4]
+
+    for invalid_curve in ([0, 1], [None] * 5, [True] * 5, [float('nan')] * 5,
+                          [mosaic.PROFILE_OFFSET_LIMIT * 2] * 5):
+        invalid = [{**channels[0], 'curves': [None, invalid_curve, None, None]}, channels[1]]
+        with pytest.raises(mosaic.MosaicError, match='Invalid lighting curves'):
+            mosaic.save_gains(dataset, first, invalid)
+    assert mosaic.load_gains(dataset, first, include_archived=True) == saved
+    mosaic.save_gains(dataset, first, [
+        {'name': channel['name'], 'gains': [1.0] * 4} for channel in channels
+    ])
+    assert mosaic.load_gains(dataset, first)['channels'][0]['curves'] == channels[0]['curves']
+
+
+def test_row_profile_uses_one_mosaic_y_and_respects_tile_flips(short_dataset):
+    import numpy as np
+
+    group, _ = mosaic.load_group(short_dataset, 0)
+    tile = group['channels'][1]['tiles'][2]
+    array = zarr.open_array(str(tile['path'] / '1'), mode='r+')
+    array[0] = 100 * np.arange(8)[:, None] + np.arange(8)[None, :]
+    positions = [[0, 0, 0], [0, 12, 0], [0, 0, 12], [0, 12, 12]]
+    shifted = [[0, 0, 0], [0, 12, 0], [2, 4, 12], [0, 12, 12]]
+    manifest = {'positions_zyx': positions, 'flip_x': True, 'flip_y': True,
+                'channels': [{}, {'positions_zyx': shifted}]}
+    view = mosaic.brightness_data(group, manifest, None)
+    assert view['profile_rows'][1][0] == {'tiles': [0, 2], 'y': 10}
+    profiles = mosaic.brightness_profile(group, manifest, 1, 0, 2)
+    assert profiles == [{'tile': 0, 'values': [170.0] * 8},
+                        {'tile': 2, 'values': list(range(407, 399, -1))}]
+    # At this Z only the shifted tile intersects the transect.
+    profiles = mosaic.brightness_profile(group, manifest, 1, 0, 5)
+    assert profiles == [{'tile': 0, 'values': None}, {'tile': 2, 'values': [380.0] * 16}]
+    with pytest.raises(mosaic.MosaicError, match='row'):
+        mosaic.brightness_profile(group, manifest, 1, 2, 2)
+
+
 def test_rejects_invalid_saved_gain_file(dataset):
     group, _ = mosaic.load_group(dataset, 0)
     path = dataset / 'gain.json'
@@ -227,6 +280,8 @@ def test_brightness_routes_and_authenticated_save(dataset, monkeypatch):
     monkeypatch.setitem(app_module.app.config, 'SESSION_COOKIE_SECURE', False)
     client = app_module.app.test_client()
     assert client.get('/datasets/1/brightness').status_code == 302
+    profile_url = '/datasets/1/brightness/profiles/0?channel=0&row=0&z=2'
+    assert client.get(profile_url).status_code == 302
     with client.session_transaction() as login_session:
         login_session['_user_id'] = 'CBI_Admin'
         login_session['_fresh'] = True
@@ -243,6 +298,10 @@ def test_brightness_routes_and_authenticated_save(dataset, monkeypatch):
     assert config['data']['gains'] == [[1.0] * 4, [1.0] * 4]
     assert 'z-plane' in html
     assert 'brightness.js' in html
+    assert client.get(profile_url).json == {
+        'profiles': [{'tile': 0, 'values': [120] * 8}, {'tile': 2, 'values': [320] * 8}]
+    }
+    assert client.get('/datasets/1/brightness/profiles/0?channel=0&row=0&z=40').status_code == 400
 
     image = client.get('/datasets/1/brightness/tiles/0/0/0/0/0/0.png?z=2&lo=0&hi=200')
     assert image.status_code == 200
@@ -264,7 +323,9 @@ def test_brightness_routes_and_authenticated_save(dataset, monkeypatch):
         '/datasets/1/brightness/tiles/0/5/0/0/0/0.png?z=2&lo=0&hi=200').status_code == 400
 
     save_url = '/datasets/1/brightness/0'
-    channels = [{'name': 'Ch488', 'gains': [1.0, 1.1, 0.9, 1.2]},
+    curve = [5, 6, 7, 8, 9]
+    channels = [{'name': 'Ch488', 'gains': [1.0, 1.1, 0.9, 1.2],
+                 'curves': [curve, None, None, None]},
                 {'name': 'Ch561', 'gains': [1.0] * 4}]
     rejected = client.post(save_url, json={'channels': channels})
     assert rejected.status_code == 403
@@ -287,6 +348,7 @@ def test_brightness_routes_and_authenticated_save(dataset, monkeypatch):
         r'<script id="brightness-config" type="application/json">(.*?)</script>',
         html, re.S).group(1))
     assert config['data']['gains'] == [[1.0, 1.1, 0.9, 1.2], [1.0] * 4]
+    assert config['data']['curves'] == [[curve, None, None, None], [None] * 4]
     assert config['data']['saved'] is True
 
     bad = [{'name': 'Ch488', 'gains': [1.0, 1.1]}, {'name': 'Ch561', 'gains': [1.0] * 4}]

@@ -40,7 +40,14 @@
         return { width, height, pixels: new type(buffer, headerSize) };
     }
 
-    function renderPatch(cache, low, high, gain) {
+    function interpolateProfile(values, x) {
+        const index = x * (values.length - 1);
+        const left = values[Math.floor(index)];
+        const right = values[Math.ceil(index)];
+        return left === null || right === null ? null : left + (right - left) * (index % 1);
+    }
+
+    function renderPatch(cache, low, high, gain, offsets) {
         const { width, height, pixels } = cache.samples;
         if (!imageData || imageData.width !== width || imageData.height !== height) {
             imageData = cache.context.createImageData(width, height);
@@ -54,19 +61,30 @@
             const multiplier = f32(gain);
             const scale = f32(255 / (high - low));
             const floatingPoint = pixels instanceof Float32Array;
-            for (let i = 0; i < pixels.length; i++) {
-                let value = pixels[i];
-                if (floatingPoint && !Number.isFinite(value)) {
-                    value = value === Infinity ? high : low;
+            const columns = offsets && Float64Array.from({ length: width }, (_, x) => {
+                const { patchX, levelWidth } = cache.samples;
+                const fraction = levelWidth > 1 ? (patchX + x) / (levelWidth - 1) : 0.5;
+                return interpolateProfile(offsets, fraction);
+            });
+            for (let i = 0, y = 0; y < height; y++) {
+                for (let x = 0; x < width; x++, i++) {
+                    let value = pixels[i];
+                    if (floatingPoint && !Number.isFinite(value)) {
+                        value = value === Infinity ? high : low;
+                    }
+                    const adjusted = f32(f32(value) * multiplier);
+                    const corrected = columns ? f32(adjusted + columns[x]) : adjusted;
+                    const gray = f32(f32(corrected - offset) * scale);
+                    rgba[i] = grayscale[Math.max(0, Math.min(255, gray)) | 0];
                 }
-                const gray = f32(f32(f32(f32(value) * multiplier) - offset) * scale);
-                rgba[i] = grayscale[Math.max(0, Math.min(255, gray)) | 0];
             }
         }
         cache.context.putImageData(imageData, 0, 0);
     }
 
-    window.createPyramidTileSource = (levels, tileSize, getUrl, lowInput, highInput, getGain) => {
+    window.interpolateTileProfile = interpolateProfile;
+    window.createPyramidTileSource = (levels, tileSize, getUrl, lowInput, highInput,
+        getGain, getOffsets) => {
         const base = levels.at(-1);
         const source = new OpenSeadragon.TileSource({
             width: base.width, height: base.height,
@@ -92,6 +110,10 @@
                     throw new Error(`Could not load source pixels (${response.status})`);
                 }
                 samples = decodePatch(await response.arrayBuffer(), tileSize);
+                if (getOffsets) {
+                    samples.patchX = job.tile.x * tileSize;
+                    samples.levelWidth = levels[job.tile.level].width;
+                }
             } catch (error) {
                 if (!controller.signal.aborted && !job.errorMsg) {
                     job.finish(null, null, error.message);
@@ -118,11 +140,14 @@
             const low = Number(lowInput.value);
             const high = Number(highInput.value);
             const gain = getGain ? getGain() : 1;
-            if (cache.low !== low || cache.high !== high || cache.gain !== gain) {
-                renderPatch(cache, low, high, gain);
+            const offsets = getOffsets?.();
+            if (cache.low !== low || cache.high !== high || cache.gain !== gain ||
+                    cache.offsets !== offsets) {
+                renderPatch(cache, low, high, gain, offsets);
                 cache.low = low;
                 cache.high = high;
                 cache.gain = gain;
+                cache.offsets = offsets;
             }
             return cache.context;
         };

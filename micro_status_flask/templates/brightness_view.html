@@ -42,11 +42,15 @@
             <button type="button" id="zoom-in" class="btn btn-outline-secondary" aria-label="Zoom in">+</button>
             <button type="button" id="zoom-out" class="btn btn-outline-secondary" aria-label="Zoom out">−</button>
         </div>
-        <p class="small text-muted mb-0">{{ data.rows }} rows × {{ data.cols }} columns · L and R badges mark the acquisition arm recorded in each tile's _meta.txt file. + brightens and − darkens the tile ×1.1 per click (hold Shift for ×1.61). Scroll to zoom.</p>
+        <p class="small text-muted">{{ data.rows }} rows × {{ data.cols }} columns · L and R badges mark the acquisition arm recorded in each tile's _meta.txt file. + brightens and − darkens the tile ×1.1 per click (hold Shift for ×1.61). Scroll to zoom.</p>
+        <p class="small text-muted mb-0">Use a row’s line-plot button to compare brightness across its center. Drag a tile’s curve up or down to adjust its lighting across all Z-planes.</p>
     </div>
     <div class="col-lg-10">
         <div id="viewer-status" role="status" aria-live="polite" class="mb-2"></div>
-        <div id="tile-viewer" aria-label="MesoSPIM lighting adjustment viewer"></div>
+        <div class="brightness-workspace">
+            <div id="tile-viewer" aria-label="MesoSPIM lighting adjustment viewer"></div>
+            <div id="brightness-plots" aria-label="Row brightness plots"></div>
+        </div>
         <div class="mt-3">
             <label for="z-plane" class="form-label">Z-plane: <span id="z-value"></span></label>
             <input id="z-plane" class="form-range" type="range" min="0" max="{{ data.z_count - 1 }}" value="{{ data.z_count // 2 }}">
@@ -56,6 +60,7 @@
 <script id="brightness-config" type="application/json">{{ {
     'data': data,
     'image_root': url_for('brightness_view', dataset_id=dataset.id) ~ '/tiles/' ~ acquisition,
+    'profile_url': url_for('brightness_row_profile', dataset_id=dataset.id, acquisition=acquisition, copy=copy),
     'save_url': url_for('save_brightness', dataset_id=dataset.id, acquisition=acquisition, copy=copy),
     'viewer_url': url_for('brightness_view', dataset_id=dataset.id),
     'copy': copy,
@@ -63,5 +68,6 @@
 }|tojson }}</script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/openseadragon/4.1.1/openseadragon.min.js"></script>
 <script defer src="{{ url_for('static', filename='pyramid_tiles.js') }}"></script>
+<script defer src="{{ url_for('static', filename='brightness_profiles.js') }}"></script>
 <script defer src="{{ url_for('static', filename='brightness.js') }}"></script>
 {% endblock %}

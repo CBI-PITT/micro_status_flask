@@ -5,6 +5,9 @@
     const data = config.data;
     const positionsByChannel = data.positions_by_channel;
     const gains = data.gains.map(channel => channel.map(gain => Number(gain)));
+    // Files use the source's X orientation; the editor and drawer use displayed X.
+    const displayCurve = curve => data.flip_x && curve ? curve.slice().reverse() : curve;
+    const curves = data.curves.map(channel => channel.map(displayCurve));
     const gainLimits = data.gain_limits;
     const baseWidth = data.tiles[0].levels.at(-1).width;
     const status = document.getElementById('viewer-status');
@@ -24,9 +27,11 @@
 
     let channelIndex = 0;
     let dirty = false;
+    let revision = 0;
     let reloadTimer;
 
-    if (!window.OpenSeadragon?.supportsCanvas || !window.createPyramidTileSource) {
+    if (!window.OpenSeadragon?.supportsCanvas || !window.createPyramidTileSource ||
+            !window.createBrightnessProfiles) {
         status.textContent = 'The zoomable image viewer could not be loaded.';
         return;
     }
@@ -34,9 +39,10 @@
     const viewer = OpenSeadragon({
         id: 'tile-viewer', showNavigationControl: false, imageLoaderLimit: 4,
         maxImageCacheCount: 120, immediateRender: false, blendTime: 0.1,
-        visibilityRatio: 0.1
+        visibilityRatio: 0.1, viewportMargins: { left: 36 }
     });
     const overlays = [];
+    const profiles = createBrightnessProfiles(viewer, config, gains, curves, setCurve);
 
     function positions() { return positionsByChannel[channelIndex]; }
 
@@ -106,9 +112,22 @@
             Math.round(current * factor * 100) / 100));
         if (value === current) return;
         gains[channelIndex][i] = value;
-        dirty = true;
         overlays[i].querySelector('.multiplier').textContent = `×${value.toFixed(2)}`;
-        message('Unsaved brightness adjustments.');
+        updateLighting(i);
+    }
+
+    function setCurve(channel, tile, curve) {
+        const current = curves[channel][tile];
+        if (curve === current || (curve && current && curve.every((v, i) => v === current[i]))) return;
+        curves[channel][tile] = curve;
+        updateLighting(tile);
+    }
+
+    function updateLighting(tile) {
+        revision++;
+        if (!dirty) message('Unsaved brightness adjustments.');
+        dirty = true;
+        profiles.redraw(tile);
         viewer.forceRedraw();
     }
 
@@ -120,11 +139,12 @@
         const getUrl = (level, x, y) =>
             `${config.image_root}/${channel}/${i}/${level}/${x}/${y}.png${query}`;
         return createPyramidTileSource(data.tiles[i].levels, data.tile_size, getUrl,
-            lowInput, highInput, () => gains[channel][i]);
+            lowInput, highInput, () => gains[channel][i], () => curves[channel][i]);
     }
 
     function drawImages(preserveView = false) {
         clearTimeout(reloadTimer);
+        profiles.refresh(channelIndex, zInput.value);
         const viewportBounds = preserveView && viewer.viewport ? viewer.viewport.getBounds(true) : null;
         viewer.clearOverlays();
         viewer.world.removeAll();
@@ -193,13 +213,14 @@
     });
     document.getElementById('save-gains').addEventListener('click', async event => {
         event.target.disabled = true;
+        const savingRevision = revision;
         message('Saving adjustments…');
         try {
             const response = await fetch(config.save_url, {
                 method: 'POST', credentials: 'same-origin',
                 headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': config.csrf_token },
                 body: JSON.stringify({ channels: data.channels.map((name, index) =>
-                    ({ name: name, gains: gains[index] })) })
+                    ({ name, gains: gains[index], curves: curves[index].map(displayCurve) })) })
             });
             if (response.redirected) {
                 throw new Error('Sign-in expired. Sign in again before saving.');
@@ -210,8 +231,9 @@
             if (!response.ok || !result) {
                 throw new Error(result?.error || `Save failed (${response.status}).`);
             }
-            dirty = false;
-            message(result.message);
+            data.saved = true;
+            dirty = revision !== savingRevision;
+            message(dirty ? 'Saved. New brightness adjustments are unsaved.' : result.message);
         } catch (error) {
             message(error.message, true);
         } finally {

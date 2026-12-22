@@ -32,6 +32,10 @@ _pending_planes = {}
 _pending_planes_lock = Lock()
 GAIN_MIN = 0.01
 GAIN_MAX = 100.0
+PROFILE_POINTS = 5
+PROFILE_SAMPLES = 513
+PROFILE_OFFSET_LIMIT = 3.4028234663852886e38  # Largest finite float32.
+_gain_write_lock = Lock()
 
 
 class MosaicError(ValueError):
@@ -518,19 +522,32 @@ def view_data(root, group, manifest):
     }
 
 
+def _profile_row(tiles, positions, row, rows):
+    indices = list(range(row, len(tiles), rows))
+    row_origins = [positions[index][1] for index in indices]
+    height = tiles[0]['levels'][0]['shape'][-2]
+    # A common Y lets overlapping tiles be compared at the same mosaic coordinates.
+    y = (min(row_origins) + max(row_origins) + height) // 2
+    return {'tiles': indices, 'y': y}
+
+
 def brightness_data(group, manifest, saved):
     """Assemble viewer context for the lighting adjustment page."""
     tiles = group['channels'][0]['tiles']
     positions = manifest['positions_zyx'] if manifest else group['stage_positions']
     by_channel = channel_positions(group, manifest)
-    defaults = [1.0] * len(tiles)
-    saved_by_name = {channel['name']: channel['gains']
+    saved_by_name = {channel['name']: channel
                      for channel in (saved or {}).get('channels', [])}
+    adjustments = [saved_by_name.get(channel['name'], {}) for channel in group['channels']]
     return {
         'name': group['name'], 'rows': group['rows'], 'cols': group['cols'],
         'channels': [channel['name'] for channel in group['channels']],
-        'gains': [saved_by_name.get(channel['name'], defaults)
-                  for channel in group['channels']],
+        'gains': [channel.get('gains', [1.0] * len(tiles)) for channel in adjustments],
+        'curves': [channel.get('curves', [None] * len(tiles)) for channel in adjustments],
+        'profile_points': PROFILE_POINTS,
+        'profile_offset_limit': PROFILE_OFFSET_LIMIT,
+        'profile_rows': [[_profile_row(tiles, positions, row, group['rows'])
+                          for row in range(group['rows'])] for positions in by_channel],
         'arms': [_tile_arm(tile) for tile in tiles],
         'gain_limits': [GAIN_MIN, GAIN_MAX],
         'saved': saved is not None, 'positions_zyx': positions,
@@ -554,59 +571,100 @@ def brightness_data(group, manifest, saved):
 
 def _valid_gains(gains, count):
     return (isinstance(gains, list) and len(gains) == count
-            and all(type(v) in (int, float) and math.isfinite(v)
-                    and GAIN_MIN <= v <= GAIN_MAX for v in gains))
+            and all(type(v) in (int, float) and GAIN_MIN <= v <= GAIN_MAX for v in gains))
 
 
-def load_gains(root, group):
-    """Return the saved brightness gains for this acquisition, or None."""
-    path = root / 'gain.json'
-    if not path.is_file():
-        return None
+def _valid_curves(curves, count):
+    return (isinstance(curves, list) and len(curves) == count
+            and all(curve is None or (
+                isinstance(curve, list) and len(curve) == PROFILE_POINTS
+                and all(type(v) in (int, float) and -PROFILE_OFFSET_LIMIT <= v <= PROFILE_OFFSET_LIMIT
+                        for v in curve)
+            ) for curve in curves))
+
+
+def _gain_channels(group, channels):
+    if not isinstance(channels, list) or len(channels) != len(group['channels']):
+        raise MosaicError('Expected one gain list per channel.')
+    validated = []
+    for channel, expected in zip(channels, group['channels']):
+        count = len(expected['tiles'])
+        if (not isinstance(channel, dict)
+                or channel.get('name') != expected['name']
+                or not _valid_gains(channel.get('gains'), count)):
+            raise MosaicError(f'Expected one positive gain per tile for {expected["name"]}.')
+        entry = {'name': expected['name'], 'gains': [float(v) for v in channel['gains']]}
+        if 'curves' in channel:
+            curves = channel['curves']
+            if not _valid_curves(curves, count):
+                raise MosaicError(f'Invalid lighting curves for {expected["name"]}.')
+            entry['curves'] = [[float(v) for v in curve] if curve else None for curve in curves]
+        validated.append(entry)
+    return validated
+
+
+def _read_gain_file(root):
     try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(data, dict) or data.get('acquisition') != group['name']:
+        data = json.loads((root / 'gain.json').read_text(encoding='utf-8'))
+    except (FileNotFoundError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _archived_gains(data):
+    archive = data.get('other_acquisitions')
+    return archive if isinstance(archive, dict) else {}
+
+
+def load_gains(root, group, *, include_archived=False):
+    """Load brightness adjustments; other tools use only the active gains."""
+    try:
+        data = _read_gain_file(root)
+        name = group['name']
+        if name == data.get('acquisition'):
+            channels = data.get('channels')
+        elif include_archived:
+            channels = _archived_gains(data).get(name)
+        else:
             return None
-        channels = data.get('channels')
-        if not isinstance(channels, list) or len(channels) != len(group['channels']):
-            return None
-        for channel, expected in zip(channels, group['channels']):
-            if (not isinstance(channel, dict)
-                    or channel.get('name') != expected['name']
-                    or not _valid_gains(channel.get('gains'), len(expected['tiles']))):
-                return None
-        return {'acquisition': group['name'], 'channels': [
-            {'name': channel['name'], 'gains': [float(v) for v in channel['gains']]}
-            for channel in channels
-        ]}
-    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return {'acquisition': name, 'channels': _gain_channels(group, channels)}
+    except (MosaicError, OSError):
         return None
 
 
 def save_gains(root, group, channels):
-    """Save per-tile brightness gains for later gain correction."""
-    if not isinstance(channels, list) or len(channels) != len(group['channels']):
-        raise MosaicError('Expected one gain list per channel.')
-    data = {'acquisition': group['name'], 'channels': []}
-    for channel, expected in zip(channels, group['channels']):
-        if (not isinstance(channel, dict)
-                or channel.get('name') != expected['name']
-                or not _valid_gains(channel.get('gains'), len(expected['tiles']))):
-            raise MosaicError(f'Expected one positive gain per tile for {expected["name"]}.')
-        data['channels'].append({'name': expected['name'],
-                                 'gains': [float(v) for v in channel['gains']]})
-    temp = None
-    try:
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=root,
-                                         prefix='.gain-', suffix='.json',
-                                         delete=False) as output:
-            temp = output.name
-            json.dump(data, output, indent=2, allow_nan=False)
-            output.write('\n')
-        os.replace(temp, root / 'gain.json')
-    finally:
-        if temp and os.path.exists(temp):
-            os.unlink(temp)
+    """Save the active gains and keep other acquisitions' lighting edits."""
+    name = group['name']
+    channels = _gain_channels(group, channels)
+    with _gain_write_lock:
+        existing = _read_gain_file(root)
+        archive = _archived_gains(existing)
+        previous_name = existing.get('acquisition')
+        previous_channels = existing.get('channels')
+        if previous_name != name and isinstance(previous_name, str) and isinstance(previous_channels, list):
+            archive[previous_name] = previous_channels
+        previous = archive.pop(name, None) if previous_name != name else previous_channels
+        if isinstance(previous, list) and len(previous) == len(channels):
+            for channel, old in zip(channels, previous):
+                if (isinstance(old, dict) and old.get('name') == channel['name']
+                        and 'curves' not in channel
+                        and _valid_curves(old.get('curves'), len(channel['gains']))):
+                    channel['curves'] = old['curves']
+        data = {'acquisition': name, 'channels': channels}
+        if archive:
+            data['other_acquisitions'] = archive
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=root,
+                                             prefix='.gain-', suffix='.json',
+                                             delete=False) as output:
+                temp = output.name
+                json.dump(data, output, indent=2, allow_nan=False)
+                output.write('\n')
+            os.replace(temp, root / 'gain.json')
+        finally:
+            if temp and os.path.exists(temp):
+                os.unlink(temp)
     return root / 'gain.json'
 
 
@@ -643,6 +701,63 @@ def _shared_image_plane(path, level, z):
     finally:
         with _pending_planes_lock:
             del _pending_planes[key]
+
+
+def _positioned_level_z(tile, level, base_z, origin_z):
+    base = tile['levels'][0]
+    local_z = base_z - origin_z
+    if not 0 <= local_z < base['shape'][-3]:
+        return None
+    physical_z = base['translation'][0] + local_z * base['scale'][0]
+    z = _round((physical_z - level['translation'][0]) / level['scale'][0])
+    return z if 0 <= z < level['shape'][-3] else None
+
+
+def brightness_profile(group, manifest, channel_index, row, base_z):
+    """Read the unadjusted horizontal intensity trace for each tile in a row."""
+    import numpy as np
+
+    if not 0 <= channel_index < len(group['channels']) or not 0 <= row < group['rows']:
+        raise MosaicError('Channel or tile row out of range.')
+    tiles = group['channels'][channel_index]['tiles']
+    positions = channel_positions(group, manifest)[channel_index]
+    if not min(p[0] for p in positions) <= base_z < max(
+        p[0] + tile['levels'][0]['shape'][-3] for p, tile in zip(positions, tiles)
+    ):
+        raise MosaicError('Z-plane out of range.')
+    row_layout = _profile_row(tiles, positions, row, group['rows'])
+    flip_x = manifest.get('flip_x', False) if manifest else False
+    flip_y = manifest.get('flip_y', False) if manifest else False
+    profiles = []
+    for index in row_layout['tiles']:
+        tile = tiles[index]
+        origin_z, origin_y, _ = positions[index]
+        base = tile['levels'][0]
+        height = base['shape'][-2]
+        y = row_layout['y'] - origin_y
+        values = None
+        if 0 <= y < height and 0 <= base_z - origin_z < base['shape'][-3]:
+            # Prefer the finest inexpensive preview. Some pyramid levels end
+            # before the final base plane, where a finer level is needed.
+            levels = tile['levels']
+            candidates = [level for level in levels if level['preview_read']] or [levels[-1]]
+            for level in [*candidates, base]:
+                z = _positioned_level_z(tile, level, base_z, origin_z)
+                if z is not None:
+                    break
+            level_height, width = level['shape'][-2:]
+            sample_y = min(level_height - 1, int((y + 0.5) * level_height / height))
+            if flip_y:
+                sample_y = level_height - 1 - sample_y
+            pixels = _shared_image_plane(tile['path'], level, z)[sample_y]
+            if flip_x:
+                pixels = pixels[::-1]
+            if width > PROFILE_SAMPLES:
+                pixels = np.interp(np.linspace(0, width - 1, PROFILE_SAMPLES),
+                                   np.arange(width), pixels)
+            values = [float(v) if np.isfinite(v) else None for v in pixels]
+        profiles.append({'tile': index, 'values': values})
+    return profiles
 
 
 def _encode_patch(pixels, low, high, gain, raw):
@@ -715,14 +830,11 @@ def render_patch(group, tile_index, level_index, col, row, base_z, low, high,
         raise MosaicError('Tile flips must be booleans.')
     if positions_by_channel is None:
         physical_z = reference['translation'][0] + base_z * reference['scale'][0]
+        z = _round((physical_z - level['translation'][0]) / level['scale'][0])
     else:
-        position = positions_by_channel[channel_index][tile_index]
-        base_level = tile['levels'][0]
-        physical_z = (base_level['translation'][0] +
-                      (base_z - position[0]) * base_level['scale'][0])
-    z = _round((physical_z - level['translation'][0]) / level['scale'][0])
+        z = _positioned_level_z(tile, level, base_z, channel_positions_zyx[tile_index][0])
     patch_height, patch_width = min(TILE_SIZE, height - y), min(TILE_SIZE, width - x)
-    if z < 0 or z >= level['shape'][-3]:
+    if z is None or not 0 <= z < level['shape'][-3]:
         if raw:
             # An empty dtype marks a tile outside the section, always drawn black.
             return struct.pack('<HH4s', patch_width, patch_height, b'')
